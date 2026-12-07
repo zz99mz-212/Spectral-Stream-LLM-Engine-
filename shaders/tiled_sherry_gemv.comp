@@ -1,0 +1,130 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Spectral-Stream-CPP v12.0: RDNA 2 Wave32 Compact 1.25-bpw TiledSherry GEMV & M=4 GEMM
+//   - Fixed compact 1.25-bpw packing (10 B per 64 weights, eliminating 60% size bloat!)
+//   - Fixed BCOS affine bias support (y = bcos_alpha * dot + bcos_beta * sum_x)
+//   - Shrunk LDS strictly to 4,224 B <= 8,192 B (from 8,448 B -> 8 WGs/CU on RX 6600!)
+//   - 32 B aligned push constants
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform SherryConsts {
+    uint rows;
+    uint cols;           // multiple of 64
+    uint batch_m;        // 1..4
+    uint groups_per_row; // cols / 64
+    uint use_bcos;       // 1 = apply bcos_alpha & bcos_beta
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer SherryBuf    { uint  packed_5bit[]; }; // 10 B per 64 weights
+layout(set = 0, binding = 1, std430) readonly  buffer ScaleBuf     { uint  scales_f16[];  }; // FP16 packed pairs
+layout(set = 0, binding = 2, std430) readonly  buffer BcosAlphaBuf { float bcos_alpha[];  };
+layout(set = 0, binding = 3, std430) readonly  buffer BcosBetaBuf  { float bcos_beta[];   };
+layout(set = 0, binding = 4, std430) readonly  buffer InputBuf     { float x[];           };
+layout(set = 0, binding = 5, std430) writeonly buffer OutputBuf    { float y[];           };
+
+// 4 * 264 * 4 B = 4,224 B <= 8,192 B (4 groups x 66 floats per token m)
+shared float s_x[4][264];
+
+float eval_sherry_quad(uint code, float a0, float a1, float a2, float a3) {
+    uint zpos = (code >> 2u) & 3u;
+    float s0 = ((code & 16u) != 0u) ? -1.0f : 1.0f;
+    float s1 = ((code & 1u) != 0u) ? -s0 : s0;
+    float s2 = ((code & 2u) != 0u) ? -s0 : s0;
+    float w0 = (zpos == 0u) ? 0.0f : s0;
+    float w1 = (zpos == 1u) ? 0.0f : ((zpos == 0u) ? s0 : s1);
+    float w2 = (zpos == 2u) ? 0.0f : ((zpos < 2u) ? s1 : s2);
+    float w3 = (zpos == 3u) ? 0.0f : s2;
+    return fma(w0, a0, fma(w1, a1, fma(w2, a2, w3 * a3)));
+}
+
+uint read_sherry_5bit(uint group_byte_off, uint q) {
+    uint chunk_off    = group_byte_off + ((q >= 8u) ? 5u : 0u);
+    uint bit_in_chunk = (q & 7u) * 5u;
+    uint abs_byte     = chunk_off + (bit_in_chunk >> 3u);
+    uint bit_sh       = bit_in_chunk & 7u;
+    uint wi           = abs_byte >> 2u;
+    uint b_off        = abs_byte & 3u;
+    uint w0           = packed_5bit[wi];
+    uint w1           = packed_5bit[wi + 1u];
+    uint shifted      = (b_off == 0u) ? w0 : ((w0 >> (b_off * 8u)) | (w1 << ((4u - b_off) * 8u)));
+    return (shifted >> bit_sh) & 31u;
+}
+
+float decode_f16_at(uint idx) {
+    vec2 pair = unpackHalf2x16(scales_f16[idx >> 1u]);
+    return ((idx & 1u) == 0u) ? pair.x : pair.y;
+}
+
+void main() {
+    uint row  = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint lane = gl_LocalInvocationID.x;
+    uint tid  = gl_LocalInvocationID.y * 32u + lane;
+    uint M    = clamp(pc.batch_m, 1u, 4u);
+    uint ng   = pc.groups_per_row;
+
+    float acc[4]   = float[4](0.0f, 0.0f, 0.0f, 0.0f);
+    float sum_x[4] = float[4](0.0f, 0.0f, 0.0f, 0.0f);
+
+    // Tile across 4 groups (256 cols) per iteration -> 4 groups * 8 lanes/group = 32/32 active lanes!
+    for (uint g_base = 0u; g_base < ng; g_base += 4u) {
+        uint k_base = g_base << 6u;
+        uint k_len  = min(256u, pc.cols - k_base);
+        for (uint m = 0u; m < M; ++m) {
+            for (uint i = tid; i < k_len; i += 128u) {
+                uint gl = i >> 6u;
+                uint ol = i & 63u;
+                s_x[m][gl * 66u + ol] = x[m * pc.cols + k_base + i];
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+
+        if (pc.use_bcos != 0u) {
+            for (uint m = 0u; m < M; ++m) {
+                float lx = 0.0f;
+                for (uint i = lane; i < k_len; i += 32u) {
+                    lx += s_x[m][(i >> 6u) * 66u + (i & 63u)];
+                }
+                sum_x[m] += subgroupAdd(lx);
+            }
+        }
+
+        uint lg = lane >> 3u; // 0..3
+        uint ql = lane & 7u;  // 0..7 (2 quads/lane)
+        uint g  = g_base + lg;
+        if (row < pc.rows && g < ng) {
+            uint gidx   = row * ng + g;
+            float sc    = decode_f16_at(gidx);
+            uint g_byte = gidx * 10u;
+            for (uint m = 0u; m < M; ++m) {
+                float gsum = 0.0f;
+                for (uint qi = 0u; qi < 2u; ++qi) {
+                    uint q    = ql * 2u + qi;
+                    uint code = read_sherry_5bit(g_byte, q);
+                    uint o    = lg * 66u + q * 4u;
+                    gsum += eval_sherry_quad(
+                        code,
+                        s_x[m][o + 0u], s_x[m][o + 1u],
+                        s_x[m][o + 2u], s_x[m][o + 3u]);
+                }
+                acc[m] = fma(gsum, sc, acc[m]);
+            }
+        }
+        barrier();
+    }
+
+    if (row < pc.rows) {
+        float alpha = (pc.use_bcos != 0u) ? bcos_alpha[row] : 1.0f;
+        float beta  = (pc.use_bcos != 0u) ? bcos_beta[row]  : 0.0f;
+        for (uint m = 0u; m < M; ++m) {
+            float total = subgroupAdd(acc[m]);
+            if (lane == 0u) {
+                y[m * pc.rows + row] = (pc.use_bcos != 0u) ? (alpha * total + beta * sum_x[m]) : total;
+            }
+        }
+    }
+}

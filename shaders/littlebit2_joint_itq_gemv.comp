@@ -1,0 +1,169 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Spectral-Stream-CPP v16.1: RDNA 2 Wave32 LittleBit-2 Joint-ITQ Bit-Packed GEMV
+//   W_hat = diag(h) * U_b * diag(g) * V_b * diag(l)
+//   where U_b in {-1,+1}^{M x rank} and V_b in {-1,+1}^{rank x N} are bit-packed into uint32_t words
+//   (bit == 1 -> +1.0, bit == 0 -> -1.0), and (h, l, g) are FP16 scale vectors packed 2-per-uint32.
+//
+//   Stage 0 (pc.stage == 0): Project latent vector
+//     z[k] = g[k] * sum_{j=0}^{N-1} sign(V_b[k, j]) * (l[j] * x[j])
+//   Stage 1 (pc.stage == 1): Primary output write
+//     y[i] = h[i] * sum_{k=0}^{rank-1} sign(U_b[i, k]) * z[k]
+//   Stage 2 (pc.stage == 2): Additive residual path
+//     y[i] += h[i] * sum_{k=0}^{rank-1} sign(U_b[i, k]) * z[k]
+//
+// RDNA 2 Wave32 occupancy & LDS budget:
+//   - Workgroup: local_size_x = 32, local_size_y = 4, local_size_z = 1 (4 Wave32 waves / WG)
+//   - Bank-free LDS tile: 16 x 33 x 4 B = 2,112 B + 64 B subgroup fallback = 2,176 B
+//     (<= 4,096 B -> 100% RDNA 2 CU occupancy, 32 active waves/CU)
+//   - Phase 3 Hardening: Explicit memoryBarrierShared() before every LDS barrier().
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform LittleBit2PushConstants {
+    uint M;             // Output rows
+    uint N;             // Input columns
+    uint rank;          // Factorization rank
+    uint stage;         // 0 = project z, 1 = primary write y, 2 = residual accumulate y +=
+    uint words_per_row; // uint32 words per row for active stage (0 = auto-compute)
+    uint has_scales;    // != 0: apply (h, l, g) FP16 scales; 0: unit scales (1.0)
+    uint pad0;
+    uint pad1;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly buffer InXBuf   { float x_in[];   };
+layout(set = 0, binding = 1, std430) readonly buffer VBitsBuf { uint  v_bits[]; };
+layout(set = 0, binding = 2, std430) readonly buffer UBitsBuf { uint  u_bits[]; };
+layout(set = 0, binding = 3, std430) readonly buffer ScaleHBuf{ uint  h_f16[];  };
+layout(set = 0, binding = 4, std430) readonly buffer ScaleLBuf{ uint  l_f16[];  };
+layout(set = 0, binding = 5, std430) readonly buffer ScaleGBuf{ uint  g_f16[];  };
+layout(set = 0, binding = 6, std430) buffer          MidZBuf  { float z_mid[];  };
+layout(set = 0, binding = 7, std430) buffer          OutYBuf  { float y_out[];  };
+
+// Total LDS = 16*33*4 B (2,112 B) + 4*4*4 B (64 B) = 2,176 B (<= 4,096 B, bank-conflict-free)
+shared float lds_tile[16][33];
+shared float lds_sub[4][4];
+
+float load_f16_h(uint idx) {
+    vec2 pair = unpackHalf2x16(h_f16[idx >> 1u]);
+    return ((idx & 1u) == 0u) ? pair.x : pair.y;
+}
+
+float load_f16_l(uint idx) {
+    vec2 pair = unpackHalf2x16(l_f16[idx >> 1u]);
+    return ((idx & 1u) == 0u) ? pair.x : pair.y;
+}
+
+float load_f16_g(uint idx) {
+    vec2 pair = unpackHalf2x16(g_f16[idx >> 1u]);
+    return ((idx & 1u) == 0u) ? pair.x : pair.y;
+}
+
+// Fast-path Wave32 subgroupAdd() on RDNA 2; portable LDS reduction if driver subgroupSize < 32
+float wave32_reduce_sum(float val, uint wave_id, uint lane) {
+    float s = subgroupAdd(val);
+    if (gl_SubgroupSize < 32u) {
+        uint n_sub = 32u / gl_SubgroupSize;
+        if (gl_SubgroupInvocationID == 0u) {
+            lds_sub[wave_id][lane / gl_SubgroupSize] = s;
+        }
+        memoryBarrierShared();
+        barrier();
+        if (lane == 0u) {
+            float total = 0.0f;
+            for (uint i = 0u; i < n_sub; ++i) {
+                total += lds_sub[wave_id][i];
+            }
+            s = total;
+        }
+    }
+    return s;
+}
+
+void main() {
+    uint lane    = gl_LocalInvocationID.x;
+    uint wave_id = gl_LocalInvocationID.y;
+    uint tid     = wave_id * 32u + lane;
+
+    uint w_local = lane & 15u;          // 0..15: word index within 16-word tile
+    uint bit_off = (lane >> 4u) << 4u;  // 0 for lanes 0..15, 16 for lanes 16..31
+
+    if (pc.stage == 0u) {
+        uint k       = gl_WorkGroupID.x * 4u + wave_id;
+        uint v_words = (pc.words_per_row > 0u) ? pc.words_per_row : ((pc.N + 31u) >> 5u);
+        float acc    = 0.0f;
+
+        for (uint w_base = 0u; w_base < v_words; w_base += 16u) {
+            uint j_base = w_base * 32u;
+            for (uint idx = tid; idx < 512u; idx += 128u) {
+                uint j = j_base + idx;
+                float val = 0.0f;
+                if (j < pc.N) {
+                    float lj = (pc.has_scales != 0u) ? load_f16_l(j) : 1.0f;
+                    val = lj * x_in[j];
+                }
+                lds_tile[idx >> 5u][idx & 31u] = val;
+            }
+            memoryBarrierShared();
+            barrier();
+
+            if (k < pc.rank) {
+                uint w = w_base + w_local;
+                if (w < v_words) {
+                    uint half_bits = v_bits[k * v_words + w] >> bit_off;
+                    for (uint s = 0u; s < 16u; ++s) {
+                        float sgn = (((half_bits >> s) & 1u) != 0u) ? 1.0f : -1.0f;
+                        acc = fma(sgn, lds_tile[w_local][bit_off + s], acc);
+                    }
+                }
+            }
+            memoryBarrierShared();
+            barrier();
+        }
+
+        float sum = wave32_reduce_sum(acc, wave_id, lane);
+        if (k < pc.rank && lane == 0u) {
+            float gk = (pc.has_scales != 0u) ? load_f16_g(k) : 1.0f;
+            z_mid[k] = gk * sum;
+        }
+    } else {
+        uint row     = gl_WorkGroupID.x * 4u + wave_id;
+        uint u_words = (pc.words_per_row > 0u) ? pc.words_per_row : ((pc.rank + 31u) >> 5u);
+        float acc    = 0.0f;
+
+        for (uint w_base = 0u; w_base < u_words; w_base += 16u) {
+            uint k_base = w_base * 32u;
+            for (uint idx = tid; idx < 512u; idx += 128u) {
+                uint k_idx = k_base + idx;
+                lds_tile[idx >> 5u][idx & 31u] = (k_idx < pc.rank) ? z_mid[k_idx] : 0.0f;
+            }
+            memoryBarrierShared();
+            barrier();
+
+            if (row < pc.M) {
+                uint w = w_base + w_local;
+                if (w < u_words) {
+                    uint half_bits = u_bits[row * u_words + w] >> bit_off;
+                    for (uint s = 0u; s < 16u; ++s) {
+                        float sgn = (((half_bits >> s) & 1u) != 0u) ? 1.0f : -1.0f;
+                        acc = fma(sgn, lds_tile[w_local][bit_off + s], acc);
+                    }
+                }
+            }
+            memoryBarrierShared();
+            barrier();
+        }
+
+        float sum = wave32_reduce_sum(acc, wave_id, lane);
+        if (row < pc.M && lane == 0u) {
+            float hi  = (pc.has_scales != 0u) ? load_f16_h(row) : 1.0f;
+            float val = hi * sum;
+            if (pc.stage == 2u) {
+                y_out[row] += val;
+            } else {
+                y_out[row] = val;
+            }
+        }
+    }
+}

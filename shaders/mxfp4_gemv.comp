@@ -1,0 +1,79 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Spectral-Stream-CPP v16.1: RDNA 2 Wave32 Native MXFP4 (E2M1 + UE8M0) GEMV Kernel
+// Target: AMD Radeon RX 6600 (gfx1032, RDNA 2 Wave32, 4 Waves/WG = 128 threads/WG, 0 B LDS!)
+// Block format (OCP MXFP4): 32 elements per block = 16 bytes packed nibbles (4 uint32s)
+//   + 1 byte UE8M0 shared block exponent (packed 4 blocks per uint32 in w_scales_u32[]).
+// Each Wave32 owns 1 output row; 32 lanes coalesce uint32 nibble loads, decode E2M1 via
+// branchless ALU (zero VGPR LUT spilling), and reduce via subgroupAdd() (zero LDS conflicts).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform Mxfp4GemvPushConsts {
+    uint  rows;           // M
+    uint  cols;           // N (padded/aligned to 32-element MXFP4 blocks)
+    uint  blocks_per_row; // (cols + 31) / 32
+    uint  flags;          // bit0: accumulate into y_out (y += ...)
+    float alpha_scale;    // Optional global output multiplier (default 1.0)
+    uint  pad0;
+    uint  pad1;
+    uint  pad2;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer InXBuf      { float x_in[];         };
+layout(set = 0, binding = 1, std430) readonly  buffer WNibblesBuf { uint  w_nibbles[];    }; // 4 uints (16 B) per 32-elem block
+layout(set = 0, binding = 2, std430) readonly  buffer WScalesBuf  { uint  w_scales_u32[]; }; // 1 byte UE8M0 per block, 4 blocks/uint
+layout(set = 0, binding = 3, std430) buffer           OutYBuf     { float y_out[];        };
+
+// Branchless ALU E2M1 nibble decode (zero VGPR LUT spilling on RDNA 2)
+float decode_e2m1(uint nib) {
+    uint s = (nib >> 3u) & 1u;
+    uint e = (nib >> 1u) & 3u;
+    uint m = nib & 1u;
+    uint shift = max(e, 1u) - 1u;
+    float scale = float(1u << shift);
+    float mant = (e == 0u) ? (float(m) * 0.5f) : fma(float(m), 0.5f, 1.0f);
+    float val = mant * scale;
+    return (s != 0u) ? -val : val;
+}
+
+// Exact OCP UE8M0 shared exponent decode (u == 255 -> 0.0 NaN guard, u == 0 -> 2^-127)
+float decode_e8m0(uint u) {
+    if (u == 255u) return 0.0f;
+    if (u == 0u)   return exp2(-127.0f);
+    return uintBitsToFloat(u << 23u);
+}
+
+void main() {
+    const uint lane    = gl_LocalInvocationID.x; // 0..31
+    const uint wave_id = gl_LocalInvocationID.y; // 0..3
+    const uint row     = gl_WorkGroupID.x * 4u + wave_id;
+    if (row >= pc.rows) return;
+
+    const uint bpr = (pc.blocks_per_row > 0u) ? pc.blocks_per_row : ((pc.cols + 31u) >> 5u);
+    const uint row_blk_base = row * bpr;
+    const uint word_in_blk  = lane >> 3u;        // 0..3 (which of the 4 uints in the 16B block)
+    const uint nib_shift    = (lane & 7u) * 4u;  // 0, 4, 8, ..., 28
+
+    float acc = 0.0f;
+    // Each iteration processes 1 full 32-element MXFP4 block across all 32 Wave32 lanes
+    for (uint blk = 0u; blk < bpr; ++blk) {
+        const uint global_blk = row_blk_base + blk;
+        const uint col        = blk * 32u + lane;
+        // Coalesced uint loads across the wave (4 unique uints per block, broadcast/cached in L0)
+        const uint pk_word    = w_nibbles[global_blk * 4u + word_in_blk];
+        const uint sc_word    = w_scales_u32[global_blk >> 2u];
+        const uint sc_byte    = (sc_word >> ((global_blk & 3u) * 8u)) & 0xFFu;
+        const float sc        = decode_e8m0(sc_byte);
+        const float w_val     = decode_e2m1((pk_word >> nib_shift) & 0xFu) * sc;
+        const float xv        = (col < pc.cols) ? x_in[col] : 0.0f;
+        acc = fma(w_val, xv, acc);
+    }
+
+    const float sum = subgroupAdd(acc) * pc.alpha_scale;
+    if (lane == 0u) {
+        const bool accum = (pc.flags & 1u) != 0u;
+        y_out[row] = accum ? (y_out[row] + sum) : sum;
+    }
+}

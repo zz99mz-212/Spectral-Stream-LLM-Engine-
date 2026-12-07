@@ -1,0 +1,297 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+
+// Spectral-Stream-CPP v12.0: RDNA 2 Wave32 Fused RMSNorm + Orthogonal Transform Shader
+//   - Synced exact SplitMix64 gamma = 0x9E3779B97F4A7C15ULL (fixes B-16!)
+//   - mode == 0: Block-64 RHT (matches fused_rmsnorm_rht_avx2 bit-for-bit)
+//   - mode == 1: GSR-BlockRHT-256 (Sequency-ordered WHT, matches gsr_block_rht256_inplace)
+//   - mode == 2: Smooth5MixedRadix (Full-row 2^a * 3^b * 5^c Householder Kronecker transform)
+//   - LDS strictly <= 4,224 B (bank-free [32][33]) => 8 WGs/CU on RX 6600!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform RmsRhtConsts {
+    uint  hidden_size; // row dimension (e.g. 768, 2304, 3072, 5120)
+    uint  rht_seed_lo;
+    uint  rht_seed_hi;
+    float eps;
+    uint  mode;        // 0 = Block64 RHT, 1 = GSR-BlockRHT-256, 2 = Smooth5MixedRadix
+    uint  pow2_exp;    // Smooth5: 2^pow2_exp
+    uint  pow3_exp;    // Smooth5: 3^pow3_exp
+    uint  pow5_exp;    // Smooth5: 5^pow5_exp
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer InBuf     { float x[];     };
+layout(std430, set = 0, binding = 1) readonly buffer WeightBuf { float w[];     };
+layout(std430, set = 0, binding = 2) buffer          OutBuf    { float y_rot[]; };
+
+// Bank-free [32][33] LDS = 4,224 B <= 8,192 B
+//   row  31     : cross-Wave32 sum-of-squares scratch (8 floats)
+//   rows 0..30  : staging tiles for GSR-256 / Smooth5-pow2
+shared float lds_tile[32][33];
+
+uvec2 u64_add(uvec2 a, uvec2 b) {
+    uint lo = a.x + b.x;
+    uint carry = (lo < a.x) ? 1u : 0u;
+    return uvec2(lo, a.y + b.y + carry);
+}
+
+uvec2 u64_mul(uvec2 a, uvec2 b) {
+    uint hi0, lo0;
+    umulExtended(a.x, b.x, hi0, lo0);
+    return uvec2(lo0, hi0 + a.x * b.y + a.y * b.x);
+}
+
+uvec2 u64_shr(uvec2 a, uint s) {
+    if (s == 0u) return a;
+    if (s >= 32u) return uvec2(a.y >> (s - 32u), 0u);
+    return uvec2((a.x >> s) | (a.y << (32u - s)), a.y >> s);
+}
+
+uvec2 splitmix64_eval(uvec2 state) {
+    uvec2 z = state ^ u64_shr(state, 30u);
+    z = u64_mul(z, uvec2(0x1CE4E5B9u, 0xBF58476Du));
+    z = z ^ u64_shr(z, 27u);
+    z = u64_mul(z, uvec2(0x133111EBu, 0x94D049BBu));
+    return z ^ u64_shr(z, 31u);
+}
+
+// Mode 0: Block-64 Rademacher sign matching apply_rademacher_signs_avx2(seed ^ (blk_off * 0x9E3779B97F4A7C15ULL))
+float sign_from_seed_block64(uint idx) {
+    uint blk_off = idx & ~63u;
+    uint local_i = idx & 63u;
+    uint step_k  = (local_i >> 3u) + 1u;
+    uint bit_k   = local_i & 7u;
+
+    uvec2 gamma   = uvec2(0x7F4A7C15u, 0x9E3779B9u);
+    uvec2 blk_mul = u64_mul(uvec2(blk_off, 0u), gamma);
+    uvec2 seed_b  = uvec2(pc.rht_seed_lo ^ blk_mul.x, pc.rht_seed_hi ^ blk_mul.y);
+    uvec2 state   = uvec2(seed_b.x ^ gamma.x, seed_b.y ^ gamma.y);
+    state = u64_add(state, u64_mul(uvec2(step_k, 0u), gamma));
+    uvec2 z = splitmix64_eval(state);
+    return (((z.x >> bit_k) & 1u) != 0u) ? -1.0f : 1.0f;
+}
+
+// Mode 1/2: apply_rademacher_signs_gamma(seed)
+float sign_rademacher_gamma(uvec2 seed_in, uint idx) {
+    uvec2 gamma = uvec2(0x7F4A7C15u, 0x9E3779B9u);
+    uvec2 base  = (seed_in.x == 0u && seed_in.y == 0u) ? gamma : seed_in;
+    uvec2 st0   = uvec2(base.x ^ 0x5A5A5A5Au, base.y ^ 0xA5A5A5A5u);
+    uint step_k = (idx >> 3u) + 1u;
+    uint bit_k  = idx & 7u;
+    uvec2 z = splitmix64_eval(u64_add(st0, u64_mul(uvec2(step_k, 0u), gamma)));
+    return (((z.x >> bit_k) & 1u) != 0u) ? -1.0f : 1.0f;
+}
+
+// Mode 1: GSR-BlockRHT-256 sign (4 draws of 64 bits per 256-elem block)
+float sign_gsr256(uint blk_idx, uint local_idx) {
+    uvec2 gamma = uvec2(0x7F4A7C15u, 0x9E3779B9u);
+    uvec2 base  = (pc.rht_seed_lo == 0u && pc.rht_seed_hi == 0u) ? gamma : uvec2(pc.rht_seed_lo, pc.rht_seed_hi);
+    uvec2 st0   = uvec2(base.x ^ 0x5A5A5A5Au, base.y ^ 0xA5A5A5A5u);
+    uint w_idx  = local_idx >> 6u;
+    uint b_idx  = local_idx & 63u;
+    uint step_k = blk_idx * 4u + w_idx + 1u;
+    uvec2 z = splitmix64_eval(u64_add(st0, u64_mul(uvec2(step_k, 0u), gamma)));
+    uint bit = (b_idx < 32u) ? ((z.x >> b_idx) & 1u) : ((z.y >> (b_idx - 32u)) & 1u);
+    return (bit != 0u) ? -1.0f : 1.0f;
+}
+
+uint gsr_perm256(uint i) {
+    return bitfieldReverse(i ^ (i >> 1u)) >> 24u;
+}
+
+void main() {
+    uint tid     = gl_LocalInvocationID.x; // 0..255
+    uint wave_id = tid >> 5u;              // 0..7
+    uint lane    = tid & 31u;              // 0..31
+    uint row_off = gl_WorkGroupID.x * pc.hidden_size;
+
+    // Pass 1: Parallel RMS reduction across 256 threads
+    float local_ss = 0.0f;
+    for (uint i = tid; i < pc.hidden_size; i += 256u) {
+        float v = x[row_off + i];
+        local_ss = fma(v, v, local_ss);
+    }
+    float wave_ss = subgroupAdd(local_ss);
+    if (lane == 0u) lds_tile[31u][wave_id] = wave_ss;
+    memoryBarrierShared();
+    barrier();
+
+    float total_ss = lds_tile[31u][0] + lds_tile[31u][1] + lds_tile[31u][2] + lds_tile[31u][3]
+                   + lds_tile[31u][4] + lds_tile[31u][5] + lds_tile[31u][6] + lds_tile[31u][7];
+    float inv_rms = inversesqrt(total_ss / float(pc.hidden_size) + pc.eps);
+
+    if (pc.mode == 0u) {
+        // Mode 0: Block-64 RHT (matches fused_rmsnorm_rht_avx2 bit-for-bit)
+        float inv_sqrt64 = 0.125f;
+        uint full64 = pc.hidden_size & ~63u;
+        for (uint base = wave_id * 64u; base < full64; base += 512u) {
+            uint i0 = base + lane;
+            uint i1 = base + lane + 32u;
+            float a0 = x[row_off + i0] * inv_rms * w[i0] * sign_from_seed_block64(i0);
+            float a1 = x[row_off + i1] * inv_rms * w[i1] * sign_from_seed_block64(i1);
+
+            { float p0 = subgroupShuffleXor(a0,  1u); float p1 = subgroupShuffleXor(a1,  1u); bool hi = (lane &  1u) != 0u; a0 = hi ? (p0 - a0) : (a0 + p0); a1 = hi ? (p1 - a1) : (a1 + p1); }
+            { float p0 = subgroupShuffleXor(a0,  2u); float p1 = subgroupShuffleXor(a1,  2u); bool hi = (lane &  2u) != 0u; a0 = hi ? (p0 - a0) : (a0 + p0); a1 = hi ? (p1 - a1) : (a1 + p1); }
+            { float p0 = subgroupShuffleXor(a0,  4u); float p1 = subgroupShuffleXor(a1,  4u); bool hi = (lane &  4u) != 0u; a0 = hi ? (p0 - a0) : (a0 + p0); a1 = hi ? (p1 - a1) : (a1 + p1); }
+            { float p0 = subgroupShuffleXor(a0,  8u); float p1 = subgroupShuffleXor(a1,  8u); bool hi = (lane &  8u) != 0u; a0 = hi ? (p0 - a0) : (a0 + p0); a1 = hi ? (p1 - a1) : (a1 + p1); }
+            { float p0 = subgroupShuffleXor(a0, 16u); float p1 = subgroupShuffleXor(a1, 16u); bool hi = (lane & 16u) != 0u; a0 = hi ? (p0 - a0) : (a0 + p0); a1 = hi ? (p1 - a1) : (a1 + p1); }
+
+            y_rot[row_off + i0] = (a0 + a1) * inv_sqrt64;
+            y_rot[row_off + i1] = (a0 - a1) * inv_sqrt64;
+        }
+        for (uint i = full64 + tid; i < pc.hidden_size; i += 256u) {
+            y_rot[row_off + i] = x[row_off + i] * inv_rms * w[i];
+        }
+    } else if (pc.mode == 1u) {
+        // Mode 1: GSR-BlockRHT-256
+        uint full256 = pc.hidden_size & ~255u;
+        uint blk_idx = 0u;
+        for (uint col_base = 0u; col_base < full256; col_base += 256u, ++blk_idx) {
+            float val = x[row_off + col_base + tid] * inv_rms * w[col_base + tid] * sign_gsr256(blk_idx, tid);
+            lds_tile[tid >> 5u][tid & 31u] = val;
+            memoryBarrierShared();
+            barrier();
+
+            // 8-stage FWHT across 256 threads in lds_tile[0..7][0..31]
+            for (uint len = 1u; len < 256u; len <<= 1u) {
+                uint p = (tid & (len - 1u)) + ((tid & ~(len - 1u)) << 1u);
+                if (tid < 128u) {
+                    uint q = p + len;
+                    float u = lds_tile[p >> 5u][p & 31u];
+                    float v = lds_tile[q >> 5u][q & 31u];
+                    lds_tile[p >> 5u][p & 31u] = u + v;
+                    lds_tile[q >> 5u][q & 31u] = u - v;
+                }
+                memoryBarrierShared();
+                barrier();
+            }
+            uint perm = gsr_perm256(tid);
+            y_rot[row_off + col_base + tid] = lds_tile[perm >> 5u][perm & 31u] * 0.0625f;
+            barrier();
+        }
+        // Dyadic tail cascade for non-256-multiple dims (if any)
+        uint rem = pc.hidden_size - full256;
+        uint off = full256;
+        uint tail_step = blk_idx * 4u;
+        while (rem > 0u) {
+            uint blk = 1u << findMSB(rem);
+            uvec2 gamma = uvec2(0x7F4A7C15u, 0x9E3779B9u);
+            uvec2 base  = (pc.rht_seed_lo == 0u && pc.rht_seed_hi == 0u) ? gamma : uvec2(pc.rht_seed_lo, pc.rht_seed_hi);
+            uvec2 st0   = uvec2(base.x ^ 0x5A5A5A5Au, base.y ^ 0xA5A5A5A5u);
+            uvec2 bseed_z = splitmix64_eval(u64_add(st0, u64_mul(uvec2(++tail_step, 0u), gamma)));
+            uvec2 bseed   = uvec2(bseed_z.x | 1u, bseed_z.y);
+            if (tid < blk) {
+                lds_tile[tid >> 5u][tid & 31u] = x[row_off + off + tid] * inv_rms * w[off + tid] * sign_rademacher_gamma(bseed, tid);
+            }
+            memoryBarrierShared();
+            barrier();
+            for (uint len = 1u; len < blk; len <<= 1u) {
+                uint p = (tid & (len - 1u)) + ((tid & ~(len - 1u)) << 1u);
+                if (tid < (blk >> 1u)) {
+                    uint q = p + len;
+                    float u = lds_tile[p >> 5u][p & 31u];
+                    float v = lds_tile[q >> 5u][q & 31u];
+                    lds_tile[p >> 5u][p & 31u] = u + v;
+                    lds_tile[q >> 5u][q & 31u] = u - v;
+                }
+                memoryBarrierShared();
+                barrier();
+            }
+            if (tid < blk) {
+                y_rot[row_off + off + tid] = lds_tile[tid >> 5u][tid & 31u] * inversesqrt(float(blk));
+            }
+            barrier();
+            off += blk;
+            rem -= blk;
+        }
+    } else {
+        // Mode 2: Smooth5MixedRadix (N = 2^pow2 * 3^pow3 * 5^pow5)
+        uvec2 s1 = (pc.rht_seed_lo == 0u && pc.rht_seed_hi == 0u)
+            ? uvec2(0x7F4A7C15u, 0x9E3779B9u)
+            : uvec2(pc.rht_seed_lo, pc.rht_seed_hi);
+        uvec2 s2 = uvec2(s1.x ^ 0x6659FD93u, s1.y ^ 0xD6E8FEB8u);
+
+        for (uint i = tid; i < pc.hidden_size; i += 256u) {
+            y_rot[row_off + i] = x[row_off + i] * inv_rms * w[i] * sign_rademacher_gamma(s1, i);
+        }
+        memoryBarrierBuffer();
+        barrier();
+
+        uint n2 = 1u << pc.pow2_exp;
+        if (n2 > 1u && n2 <= 1024u) {
+            float inv_sq_n2 = inversesqrt(float(n2));
+            for (uint base = 0u; base < pc.hidden_size; base += n2) {
+                for (uint i = tid; i < n2; i += 256u) {
+                    lds_tile[i >> 5u][i & 31u] = y_rot[row_off + base + i];
+                }
+                memoryBarrierShared();
+                barrier();
+                for (uint len = 1u; len < n2; len <<= 1u) {
+                    for (uint pair = tid; pair < (n2 >> 1u); pair += 256u) {
+                        uint p = (pair & (len - 1u)) + ((pair & ~(len - 1u)) << 1u);
+                        uint q = p + len;
+                        float u = lds_tile[p >> 5u][p & 31u];
+                        float v = lds_tile[q >> 5u][q & 31u];
+                        lds_tile[p >> 5u][p & 31u] = u + v;
+                        lds_tile[q >> 5u][q & 31u] = u - v;
+                    }
+                    memoryBarrierShared();
+                    barrier();
+                }
+                for (uint i = tid; i < n2; i += 256u) {
+                    y_rot[row_off + base + i] = lds_tile[i >> 5u][i & 31u] * inv_sq_n2;
+                }
+                memoryBarrierBuffer();
+                barrier();
+            }
+        }
+
+        uint stride = n2;
+        for (uint b3 = 0u; b3 < pc.pow3_exp; ++b3) {
+            uint total_triples = pc.hidden_size / 3u;
+            for (uint idx = tid; idx < total_triples; idx += 256u) {
+                uint grp = idx / stride;
+                uint j   = idx - grp * stride;
+                uint p0  = row_off + grp * (stride * 3u) + j;
+                float a = y_rot[p0];
+                float b = y_rot[p0 + stride];
+                float c = y_rot[p0 + 2u * stride];
+                float t = (2.0f / 3.0f) * (a + b + c);
+                y_rot[p0]              = t - a;
+                y_rot[p0 + stride]     = t - b;
+                y_rot[p0 + 2u * stride]= t - c;
+            }
+            memoryBarrierBuffer();
+            barrier();
+            stride *= 3u;
+        }
+        for (uint b5 = 0u; b5 < pc.pow5_exp; ++b5) {
+            uint total_quints = pc.hidden_size / 5u;
+            for (uint idx = tid; idx < total_quints; idx += 256u) {
+                uint grp = idx / stride;
+                uint j   = idx - grp * stride;
+                uint p0  = row_off + grp * (stride * 5u) + j;
+                float v0 = y_rot[p0];
+                float v1 = y_rot[p0 + stride];
+                float v2 = y_rot[p0 + 2u * stride];
+                float v3 = y_rot[p0 + 3u * stride];
+                float v4 = y_rot[p0 + 4u * stride];
+                float t  = 0.4f * (v0 + v1 + v2 + v3 + v4);
+                y_rot[p0]              = t - v0;
+                y_rot[p0 + stride]     = t - v1;
+                y_rot[p0 + 2u * stride]= t - v2;
+                y_rot[p0 + 3u * stride]= t - v3;
+                y_rot[p0 + 4u * stride]= t - v4;
+            }
+            memoryBarrierBuffer();
+            barrier();
+            stride *= 5u;
+        }
+
+        for (uint i = tid; i < pc.hidden_size; i += 256u) {
+            y_rot[row_off + i] *= sign_rademacher_gamma(s2, i);
+        }
+    }
+}

@@ -1,0 +1,76 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Spectral-Stream-CPP v16.1: RDNA 2 Wave32 Engram Depthwise Conv1D + Sigmoid Fusion Gate Kernel
+// Target: AMD Radeon RX 6600 (gfx1032, RDNA 2 Wave32, 4 Waves/WG = 128 threads/WG, 0 B LDS!)
+// Executes causal depthwise Conv1D (kernel_size <= 4) over projected Engram value stream
+// with per-channel sigmoid fusion gate:
+//   conv_out[d] = sum_{k=0..K-1} conv_w[d * K + k] * state[k * D + d]
+//   gate[d]     = 1.0 / (1.0 + exp(-clamp(gate_logits[d], -40.0, 40.0)))
+//   h_out[d]    = h_in[d] + gate[d] * conv_out[d]
+// Also shifts the causal Conv1D state ring in-place when flags bit0 is set.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform EngramConvGatePushConsts {
+    uint  hidden_dim;  // D (e.g. 5120)
+    uint  engram_dim;  // Engram projected dim (e.g. 2048 or D)
+    uint  kernel_size; // Depthwise Conv1D kernel size K (<= 4)
+    uint  num_heads;   // Engram heads (e.g. 8)
+    float eps;         // RMS/sigmoid stabilizer
+    uint  flags;       // bit0: update conv_state ring with engram_v; bit1: SiLU after Conv1D
+    uint  pad0;
+    uint  pad1;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer HInBuf       { float h_in[];        }; // [D]
+layout(set = 0, binding = 1, std430) readonly  buffer EngramVBuf   { float engram_v[];    }; // [D] current token projected V
+layout(set = 0, binding = 2, std430) readonly  buffer ConvWBuf     { float conv_w[];      }; // [D, K] depthwise conv weights
+layout(set = 0, binding = 3, std430) readonly  buffer GateLogitBuf { float gate_logits[]; }; // [D] or [num_heads] gate pre-activations
+layout(set = 0, binding = 4, std430) buffer           ConvStateBuf { float conv_state[];  }; // [K, D] causal history ring
+layout(set = 0, binding = 5, std430) writeonly buffer HOutBuf      { float h_out[];       }; // [D]
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint wy   = gl_LocalInvocationID.y;
+    const uint gid  = gl_WorkGroupID.x * 128u + wy * 32u + lane;
+    if (gid >= pc.hidden_dim) return;
+
+    const uint D = pc.hidden_dim;
+    const uint K = clamp(pc.kernel_size, 1u, 4u);
+    const bool update_state = (pc.flags & 1u) != 0u;
+    const bool apply_silu   = (pc.flags & 2u) != 0u;
+
+    // Load causal history taps and shift in current engram_v[gid]
+    float hist[4];
+    for (uint k = 0u; k + 1u < K; ++k) {
+        hist[k] = conv_state[(k + 1u) * D + gid];
+    }
+    hist[K - 1u] = engram_v[gid];
+
+    if (update_state) {
+        for (uint k = 0u; k < K; ++k) {
+            conv_state[k * D + gid] = hist[k];
+        }
+    }
+
+    // Depthwise Conv1D across K causal taps
+    float conv_val = 0.0f;
+    const uint w_base = gid * K;
+    for (uint k = 0u; k < K; ++k) {
+        conv_val = fma(conv_w[w_base + k], hist[k], conv_val);
+    }
+
+    if (apply_silu) {
+        conv_val = (conv_val < -40.0f) ? 0.0f : (conv_val / (1.0f + exp(-conv_val)));
+    }
+
+    // Sigmoid fusion gate (supports per-channel or per-head gate logits)
+    const uint g_idx = (pc.engram_dim > 0u && pc.engram_dim < D)
+        ? min((gid * pc.engram_dim) / D, pc.engram_dim - 1u)
+        : gid;
+    const float g_logit = clamp(gate_logits[g_idx], -40.0f, 40.0f);
+    const float gate    = 1.0f / (1.0f + exp(-g_logit));
+
+    h_out[gid] = fma(gate, conv_val, h_in[gid]);
+}

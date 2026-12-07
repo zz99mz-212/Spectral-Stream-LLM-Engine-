@@ -1,0 +1,105 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Spectral-Stream-CPP v16.1: RDNA 2 Wave32 Absorbed MLA Decode Attention Kernel
+// Target: AMD Radeon RX 6600 (gfx1032, RDNA 2 Wave32, 4 Waves/WG = 128 threads/WG, 0 B LDS!)
+// Implements O(T * d_c) decode-time matrix absorption for DeepSeek-V4.1-Flash:
+//   - score[h, t] = (dot(q_absorbed[h], c_KV[t]) + dot(q_rope[h], k_R[t])) * attn_scale
+//     where attn_scale = (mscale * mscale) / sqrt(d_nope + d_rope) (YaRN mscale preserved)
+//   - Online FlashAttention softmax initialized with learned per-head attn_sink[h]:
+//     m = attn_sink[h], l = 1.0, o_latent[h] = 0.0 (sink absorbs probability mass only)
+//   - Accumulates o_latent[h] = sum_t(prob[h, t] * c_KV[t]) / l in 16 VGPRs/lane (d_c <= 512)
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform MlaAbsorbedPushConsts {
+    uint  seq_len;     // Cached KV sequence length T
+    uint  d_c;         // Compressed KV latent dim (e.g. 512; <= 512 for 16 VGPRs/lane)
+    uint  d_rope;      // Decoupled RoPE key/query dim (e.g. 64; <= 64 for 2 VGPRs/lane)
+    uint  num_heads;   // Attention heads H (e.g. 64)
+    float attn_scale;  // Exact (mscale * mscale) / sqrt(d_nope + d_rope)
+    float mscale;      // YaRN mscale (informational / applied if flags bit1 set)
+    uint  flags;       // bit0: enable attn_sink[h]; bit1: multiply attn_scale by mscale^2
+    uint  pad0;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer QAbsorbedBuf { float q_absorbed[];  }; // [H, d_c]
+layout(set = 0, binding = 1, std430) readonly  buffer QRopeBuf     { float q_rope[];      }; // [H, d_rope]
+layout(set = 0, binding = 2, std430) readonly  buffer CKvCacheBuf  { float c_kv_cache[];  }; // [T, d_c]
+layout(set = 0, binding = 3, std430) readonly  buffer KRCacheBuf   { float k_r_cache[];   }; // [T, d_rope]
+layout(set = 0, binding = 4, std430) readonly  buffer AttnSinkBuf  { float attn_sink[];   }; // [H]
+layout(set = 0, binding = 5, std430) writeonly buffer OLatentBuf   { float o_latent_out[];}; // [H, d_c]
+
+void main() {
+    const uint lane    = gl_LocalInvocationID.x; // 0..31
+    const uint wave_id = gl_LocalInvocationID.y; // 0..3
+    const uint head    = gl_WorkGroupID.x * 4u + wave_id;
+    const bool valid   = (head < pc.num_heads);
+
+    const uint dc     = min(pc.d_c, 512u);
+    const uint drope  = min(pc.d_rope, 64u);
+    const bool use_sink = (pc.flags & 1u) != 0u;
+    const bool mul_ms   = (pc.flags & 2u) != 0u;
+    const float eff_scale = mul_ms ? (pc.attn_scale * pc.mscale * pc.mscale) : pc.attn_scale;
+
+    // Register-resident query vectors & latent output accumulator (zero LDS spill)
+    float qa_reg[16];
+    float o_acc[16];
+    const uint qa_base = head * pc.d_c;
+    for (uint i = 0u; i < 16u; ++i) {
+        const uint idx = i * 32u + lane;
+        qa_reg[i] = (valid && idx < dc) ? q_absorbed[qa_base + idx] : 0.0f;
+        o_acc[i]  = 0.0f;
+    }
+
+    float qr_reg[2];
+    const uint qr_base = head * pc.d_rope;
+    for (uint i = 0u; i < 2u; ++i) {
+        const uint idx = i * 32u + lane;
+        qr_reg[i] = (valid && idx < drope) ? q_rope[qr_base + idx] : 0.0f;
+    }
+
+    // Initialize online softmax with learned attn_sink[head] (sink absorbs probability mass only)
+    float m_max = (valid && use_sink) ? attn_sink[head] : -1e30f;
+    float l_sum = (valid && use_sink) ? 1.0f : 0.0f;
+
+    for (uint t = 0u; t < pc.seq_len; ++t) {
+        const uint c_base = t * pc.d_c;
+        const uint k_base = t * pc.d_rope;
+
+        float partial = 0.0f;
+        float c_reg[16];
+        for (uint i = 0u; i < 16u; ++i) {
+            const uint idx = i * 32u + lane;
+            const float cv = (idx < dc) ? c_kv_cache[c_base + idx] : 0.0f;
+            c_reg[i] = cv;
+            partial  = fma(qa_reg[i], cv, partial);
+        }
+        for (uint i = 0u; i < 2u; ++i) {
+            const uint idx = i * 32u + lane;
+            const float kv = (idx < drope) ? k_r_cache[k_base + idx] : 0.0f;
+            partial = fma(qr_reg[i], kv, partial);
+        }
+
+        const float score = subgroupAdd(partial) * eff_scale;
+        const float m_new = max(m_max, score);
+        const float alpha = exp(m_max - m_new);
+        const float p_cur = exp(score - m_new);
+        l_sum = fma(l_sum, alpha, p_cur);
+        m_max = m_new;
+
+        for (uint i = 0u; i < 16u; ++i) {
+            o_acc[i] = fma(p_cur, c_reg[i], o_acc[i] * alpha);
+        }
+    }
+
+    if (!valid) return;
+
+    const float inv_l = (l_sum > 1e-12f) ? (1.0f / l_sum) : 0.0f;
+    for (uint i = 0u; i < 16u; ++i) {
+        const uint idx = i * 32u + lane;
+        if (idx < dc) {
+            o_latent_out[qa_base + idx] = o_acc[i] * inv_l;
+        }
+    }
+}

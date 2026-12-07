@@ -1,0 +1,282 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_KHR_shader_subgroup_ballot     : require
+
+// Spectral-Stream-CPP v12.0: RDNA 2 Wave32 PlasmaPhase-v12 + Sherry 3:4 GEMV
+// Implements `PlasmaSherryMatrixV12`:
+//   y = (Optional GSR-RHT256 + 1.25-bpw Sherry 3:4 + BCOS) * x + U_debye * (V_debye * x) + DeltaCOO_4B * x
+//   - Bank-free LDS: shared float lds_x[32][33] = 4,224 B <= 8,192 B (8 WGs/CU on RX 6600!)
+//   - 4 B Delta-COO sparse residual decoded in parallel via Wave32 subgroupInclusiveAdd!
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform PlasmaSherryConsts {
+    uint rows;
+    uint cols;           // multiple of 64
+    uint debye_rank;     // e.g. 8
+    uint delta_nnz;      // number of 4 B DeltaCoo entries (0 if none)
+    uint flags;          // bit0: use_bcos, bit1: apply_gsr_rht256_on_x (0=x_rot pre-rotated or unrotated)
+    uint seed_lo;        // SplitMix64 low 32b (gamma = 0x9E3779B97F4A7C15ULL)
+    uint seed_hi;        // SplitMix64 high 32b
+    uint groups_per_row; // cols / 64
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer SherryBuf    { uint  packed_5bit[]; }; // 10 B/group
+layout(set = 0, binding = 1, std430) readonly  buffer ScaleBuf     { uint  scales_f16[];  };
+layout(set = 0, binding = 2, std430) readonly  buffer BcosAlphaBuf { float bcos_alpha[];  };
+layout(set = 0, binding = 3, std430) readonly  buffer BcosBetaBuf  { float bcos_beta[];   };
+layout(set = 0, binding = 4, std430) readonly  buffer DebyeUBuf    { float debye_U[];     }; // [rows * debye_rank]
+layout(set = 0, binding = 5, std430) readonly  buffer DebyeVBuf    { float debye_V[];     }; // [debye_rank * cols]
+layout(set = 0, binding = 6, std430) readonly  buffer DeltaCooBuf  { uint  delta_coo[];   }; // lo16=delta_idx, hi16=f16
+layout(set = 0, binding = 7, std430) readonly  buffer InputBuf     { float x_in[];        };
+layout(set = 0, binding = 8, std430) writeonly buffer OutputBuf    { float y_out[];       };
+
+// Bank-free LDS: 32 * 33 * 4 = 4,224 B <= 8,192 B
+//   rows 0..7   : 256-float chunk of x_rot (4 groups of 64 weights)
+//   rows 9..16  : GSR permutation scratch
+//   row  17     : z_debye[0..31]
+shared float lds_x[32][33];
+
+uvec2 u64_add(uvec2 a, uvec2 b) {
+    uint lo = a.x + b.x;
+    uint carry = (lo < a.x) ? 1u : 0u;
+    return uvec2(lo, a.y + b.y + carry);
+}
+
+uvec2 u64_mul(uvec2 a, uvec2 b) {
+    uint hi0, lo0;
+    umulExtended(a.x, b.x, hi0, lo0);
+    return uvec2(lo0, hi0 + a.x * b.y + a.y * b.x);
+}
+
+uvec2 u64_shr(uvec2 a, uint s) {
+    if (s == 0u) return a;
+    if (s >= 32u) return uvec2(a.y >> (s - 32u), 0u);
+    return uvec2((a.x >> s) | (a.y << (32u - s)), a.y >> s);
+}
+
+float rademacher_sign_256(uvec2 seed_masked, uint blk_idx, uint elem_idx) {
+    uint w_idx = elem_idx >> 6u;
+    uint b_idx = elem_idx & 63u;
+    uint step  = blk_idx * 4u + w_idx + 1u;
+    uvec2 st   = u64_add(seed_masked, u64_mul(uvec2(step, 0u), uvec2(0x7F4A7C15u, 0x9E3779B9u)));
+    uvec2 z    = st ^ u64_shr(st, 30u);
+    z = u64_mul(z, uvec2(0x1CE4E5B9u, 0xBF58476Du));
+    z = z ^ u64_shr(z, 27u);
+    z = u64_mul(z, uvec2(0x133111EBu, 0x94D049BBu));
+    z = z ^ u64_shr(z, 31u);
+    uint bit = (b_idx < 32u) ? ((z.x >> b_idx) & 1u) : ((z.y >> (b_idx - 32u)) & 1u);
+    return (bit != 0u) ? -1.0f : 1.0f;
+}
+
+uint gsr_perm256(uint i) {
+    return bitfieldReverse(i ^ (i >> 1u)) >> 24u;
+}
+
+void gsr_rht256_in_lds(uint blk_idx) {
+    uint lane = gl_LocalInvocationID.x;
+    uint wave_id = gl_LocalInvocationID.y;
+    uint tid = wave_id * 32u + lane;
+
+    uvec2 base_st = (pc.seed_lo == 0u && pc.seed_hi == 0u)
+        ? uvec2(0x7F4A7C15u, 0x9E3779B9u)
+        : uvec2(pc.seed_lo, pc.seed_hi);
+    uvec2 seed_masked = uvec2(base_st.x ^ 0x5A5A5A5Au, base_st.y ^ 0xA5A5A5A5u);
+
+    uint i0 = tid;
+    uint i1 = tid + 128u;
+    lds_x[i0 >> 5u][i0 & 31u] *= rademacher_sign_256(seed_masked, blk_idx, i0);
+    lds_x[i1 >> 5u][i1 & 31u] *= rademacher_sign_256(seed_masked, blk_idx, i1);
+    memoryBarrierShared();
+    barrier();
+
+    uint w_base = wave_id * 2u;
+    float a0 = lds_x[w_base + 0u][lane];
+    float a1 = lds_x[w_base + 1u][lane];
+    { float p0 = subgroupShuffleXor(a0,  1u); float p1 = subgroupShuffleXor(a1,  1u); bool hi = (lane &  1u) != 0u; a0 = hi ? (p0 - a0) : (a0 + p0); a1 = hi ? (p1 - a1) : (a1 + p1); }
+    { float p0 = subgroupShuffleXor(a0,  2u); float p1 = subgroupShuffleXor(a1,  2u); bool hi = (lane &  2u) != 0u; a0 = hi ? (p0 - a0) : (a0 + p0); a1 = hi ? (p1 - a1) : (a1 + p1); }
+    { float p0 = subgroupShuffleXor(a0,  4u); float p1 = subgroupShuffleXor(a1,  4u); bool hi = (lane &  4u) != 0u; a0 = hi ? (p0 - a0) : (a0 + p0); a1 = hi ? (p1 - a1) : (a1 + p1); }
+    { float p0 = subgroupShuffleXor(a0,  8u); float p1 = subgroupShuffleXor(a1,  8u); bool hi = (lane &  8u) != 0u; a0 = hi ? (p0 - a0) : (a0 + p0); a1 = hi ? (p1 - a1) : (a1 + p1); }
+    { float p0 = subgroupShuffleXor(a0, 16u); float p1 = subgroupShuffleXor(a1, 16u); bool hi = (lane & 16u) != 0u; a0 = hi ? (p0 - a0) : (a0 + p0); a1 = hi ? (p1 - a1) : (a1 + p1); }
+
+    lds_x[w_base + 0u][lane] = a0 + a1;
+    lds_x[w_base + 1u][lane] = a0 - a1;
+    memoryBarrierShared();
+    barrier();
+
+    {
+        uint r_lo = ((tid >> 5u) & 1u) + ((tid >> 6u) * 4u);
+        uint r_hi = r_lo + 2u;
+        float u = lds_x[r_lo][lane];
+        float v = lds_x[r_hi][lane];
+        lds_x[r_lo][lane] = u + v;
+        lds_x[r_hi][lane] = u - v;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    {
+        float u = lds_x[tid >> 5u][lane];
+        float v = lds_x[(tid >> 5u) + 4u][lane];
+        lds_x[tid >> 5u][lane]       = (u + v) * 0.0625f;
+        lds_x[(tid >> 5u) + 4u][lane] = (u - v) * 0.0625f;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    uint p0 = gsr_perm256(i0);
+    uint p1 = gsr_perm256(i1);
+    lds_x[9u + (i0 >> 5u)][i0 & 31u] = lds_x[p0 >> 5u][p0 & 31u];
+    lds_x[9u + (i1 >> 5u)][i1 & 31u] = lds_x[p1 >> 5u][p1 & 31u];
+    memoryBarrierShared();
+    barrier();
+    lds_x[i0 >> 5u][i0 & 31u] = lds_x[9u + (i0 >> 5u)][i0 & 31u];
+    lds_x[i1 >> 5u][i1 & 31u] = lds_x[9u + (i1 >> 5u)][i1 & 31u];
+    memoryBarrierShared();
+    barrier();
+}
+
+float eval_sherry_quad(uint code, float a0, float a1, float a2, float a3) {
+    uint zpos = (code >> 2u) & 3u;
+    float s0 = ((code & 16u) != 0u) ? -1.0f : 1.0f;
+    float s1 = ((code & 1u) != 0u) ? -s0 : s0;
+    float s2 = ((code & 2u) != 0u) ? -s0 : s0;
+    float w0 = (zpos == 0u) ? 0.0f : s0;
+    float w1 = (zpos == 1u) ? 0.0f : ((zpos == 0u) ? s0 : s1);
+    float w2 = (zpos == 2u) ? 0.0f : ((zpos < 2u) ? s1 : s2);
+    float w3 = (zpos == 3u) ? 0.0f : s2;
+    return fma(w0, a0, fma(w1, a1, fma(w2, a2, w3 * a3)));
+}
+
+uint read_sherry_5bit(uint group_byte_off, uint q) {
+    // 16 quads * 5 bits = 10 bytes = two 5-byte chunks of 8 quads (bytes 0..4 and 5..9)
+    uint chunk_off = group_byte_off + ((q >= 8u) ? 5u : 0u);
+    uint bit_in_chunk = (q & 7u) * 5u;
+    uint abs_byte = chunk_off + (bit_in_chunk >> 3u);
+    uint bit_sh   = bit_in_chunk & 7u;
+    uint wi       = abs_byte >> 2u;
+    uint b_off    = abs_byte & 3u;
+    uint w0 = packed_5bit[wi];
+    uint w1 = packed_5bit[wi + 1u];
+    uint shifted = (b_off == 0u) ? w0 : ((w0 >> (b_off * 8u)) | (w1 << ((4u - b_off) * 8u)));
+    return (shifted >> bit_sh) & 31u;
+}
+
+float decode_f16_at(uint idx) {
+    vec2 pair = unpackHalf2x16(scales_f16[idx >> 1u]);
+    return ((idx & 1u) == 0u) ? pair.x : pair.y;
+}
+
+void main() {
+    uint lane    = gl_LocalInvocationID.x;
+    uint wave_id = gl_LocalInvocationID.y;
+    uint tid     = wave_id * 32u + lane;
+    uint row     = gl_WorkGroupID.x * 4u + wave_id;
+    bool valid_row = (row < pc.rows);
+
+    // 1. Cooperative Debye V * x projection: z[k] = dot(debye_V[k], x_in)
+    uint dr = min(pc.debye_rank, 32u);
+    for (uint k = wave_id; k < dr; k += 4u) {
+        float dacc = 0.0f;
+        uint vbase = k * pc.cols;
+        for (uint c = lane; c < pc.cols; c += 32u) {
+            dacc = fma(debye_V[vbase + c], x_in[c], dacc);
+        }
+        float z_k = subgroupAdd(dacc);
+        if (lane == 0u) lds_x[17u][k] = z_k;
+    }
+
+    // 2. Main Sherry 1.25-bpw bulk pass in 256-col (4-group) chunks
+    float bulk_acc = 0.0f;
+    float sum_x    = 0.0f;
+    bool do_gsr    = (pc.flags & 2u) != 0u;
+    uint blk_idx   = 0u;
+
+    for (uint c_base = 0u; c_base < pc.cols; c_base += 256u, ++blk_idx) {
+        uint c_len = min(256u, pc.cols - c_base);
+        lds_x[tid >> 5u][tid & 31u] = (tid < c_len) ? x_in[c_base + tid] : 0.0f;
+        lds_x[(tid + 128u) >> 5u][(tid + 128u) & 31u] = ((tid + 128u) < c_len) ? x_in[c_base + tid + 128u] : 0.0f;
+        memoryBarrierShared();
+        barrier();
+
+        if (do_gsr && c_len == 256u) {
+            gsr_rht256_in_lds(blk_idx);
+        }
+
+        // Accumulate exact sum_x of x_rot across all 4 waves via lds_x[18][0..3]
+        float lx0 = (tid < c_len) ? lds_x[tid >> 5u][tid & 31u] : 0.0f;
+        float lx1 = ((tid + 128u) < c_len) ? lds_x[(tid + 128u) >> 5u][(tid + 128u) & 31u] : 0.0f;
+        float w_sx = subgroupAdd(lx0 + lx1);
+        if (lane == 0u) lds_x[18u][wave_id] = w_sx;
+        memoryBarrierShared();
+        barrier();
+        if (lane == 0u) {
+            sum_x += lds_x[18u][0] + lds_x[18u][1] + lds_x[18u][2] + lds_x[18u][3];
+        }
+
+        if (valid_row) {
+            uint g_base = c_base >> 6u;
+            uint n_grp  = min(4u, pc.groups_per_row - g_base);
+            // 8 lanes per group (32 lanes / 4 groups): lg = lane >> 3 (0..3), ql = lane & 7 (2 quads per lane)
+            uint lg = lane >> 3u;
+            uint ql = lane & 7u;
+            if (lg < n_grp) {
+                uint gidx = row * pc.groups_per_row + g_base + lg;
+                float sc  = decode_f16_at(gidx);
+                uint g_byte = gidx * 10u;
+                float gsum = 0.0f;
+                for (uint qi = 0u; qi < 2u; ++qi) {
+                    uint q = ql * 2u + qi;
+                    uint code = read_sherry_5bit(g_byte, q);
+                    uint li = lg * 64u + q * 4u;
+                    float a0 = lds_x[(li + 0u) >> 5u][(li + 0u) & 31u];
+                    float a1 = lds_x[(li + 1u) >> 5u][(li + 1u) & 31u];
+                    float a2 = lds_x[(li + 2u) >> 5u][(li + 2u) & 31u];
+                    float a3 = lds_x[(li + 3u) >> 5u][(li + 3u) & 31u];
+                    gsum += eval_sherry_quad(code, a0, a1, a2, a3);
+                }
+                bulk_acc = fma(gsum, sc, bulk_acc);
+            }
+        }
+        barrier();
+    }
+
+    float total_bulk = subgroupAdd(bulk_acc);
+    float y_val = total_bulk;
+    if (valid_row && lane == 0u) {
+        if ((pc.flags & 1u) != 0u) {
+            y_val = bcos_alpha[row] * y_val + bcos_beta[row] * sum_x;
+        }
+        for (uint k = 0u; k < dr; ++k) {
+            y_val = fma(debye_U[row * pc.debye_rank + k], lds_x[17u][k], y_val);
+        }
+    }
+    y_val = subgroupBroadcast(y_val, 0u);
+
+    // 3. 4 B Delta-COO sparse residual decoded in parallel via Wave32 subgroupInclusiveAdd!
+    if (pc.delta_nnz > 0u && valid_row) {
+        uint running_base = 0u;
+        float sp_acc = 0.0f;
+        uint row_start = row * pc.cols;
+        uint row_end   = row_start + pc.cols;
+        for (uint base = 0u; base < pc.delta_nnz; base += 32u) {
+            uint idx = base + lane;
+            uint packed = (idx < pc.delta_nnz) ? delta_coo[idx] : 0u;
+            uint d = packed & 0xFFFFu;
+            uint lin = running_base + subgroupInclusiveAdd(d);
+            running_base = subgroupBroadcast(lin, 31u);
+            if (idx < pc.delta_nnz && (packed >> 16u) != 0u) {
+                if (lin >= row_start && lin < row_end) {
+                    float val = unpackHalf2x16(packed >> 16u).x;
+                    sp_acc = fma(val, x_in[lin - row_start], sp_acc);
+                }
+            }
+        }
+        y_val += subgroupAdd(sp_acc);
+    }
+
+    if (valid_row && lane == 0u) {
+        y_out[row] = y_val;
+    }
+}

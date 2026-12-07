@@ -1,0 +1,207 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Spectral-Stream-CPP v16.1: RDNA 2 Wave32 Fused Top-K QAWM/MXFP4 MoE Clamped SwiGLU Kernel
+// Target: AMD Radeon RX 6600 (gfx1032, RDNA 2 Wave32, 4 Waves/WG = 128 threads/WG)
+// LDS budget: (8*33 + 4*33) * 4 B + 16*4 B + 16*4 B = 1,712 B <= 6,144 B <= 8,192 B (100% CU occupancy!)
+// Phase 3 Hardening:
+//   - Removed duplicate route_scale multiplication (route_meta[k].y already holds normalized
+//     w_k = (s_k / sum_j s_j) * routed_scaling_factor; eliminates 2.25x magnitude error).
+//   - Reads compressed QAWM/MXFP4 centroid + spectral core + residual uint payloads from Slabs 4-9
+//     using branchless ALU E2M1 + E8M0 decode (zero VGPR spilling).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform QawmMoeSwigluPushConsts {
+    uint  out_dim;     // M (e.g. 5120)
+    uint  in_dim;      // N (e.g. 5120)
+    uint  basis_rank;  // r_b (<= 256, shared cluster/layer input basis)
+    uint  top_k;       // Active routed experts (e.g. 6 for DeepSeek-V4.1-Flash)
+    uint  inter_dim;   // F (e.g. 2304 per expert)
+    uint  flags;       // bit0: x_in is already projected z[rb]; bit1: accumulate y_out; bit2: raw FP32 compat
+    float route_scale; // Informational / unused when route_meta[k].y is already scaled (single application)
+    uint  pad0;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer InVecBuf      { float x_in[];             };
+layout(set = 0, binding = 1, std430) readonly  buffer BasisBuf      { float basis_w[];          };
+layout(set = 0, binding = 2, std430) readonly  buffer ExpertW1Buf   { uint  expert_w1_packed[]; };
+layout(set = 0, binding = 3, std430) readonly  buffer ExpertW3Buf   { uint  expert_w3_packed[]; };
+layout(set = 0, binding = 4, std430) readonly  buffer ExpertW2Buf   { uint  expert_w2_packed[]; };
+layout(set = 0, binding = 5, std430) buffer           OutVecBuf     { float y_out[];            };
+layout(set = 0, binding = 6, std430) readonly  buffer RouteMetaBuf  { uvec2 route_meta[];       };
+
+// Bank-conflict-free [33]-strided LDS tiles (gcd(33, 32) == 1) -> 1,712 B total
+shared float lds_z[8][33];        // 1,056 B: shared projected input coordinates z[0..rb-1]
+shared float lds_act[4][33];      //   528 B: 128-element tile of fused SwiGLU activations
+shared uint  lds_route_id[16];    //    64 B: staged Top-K expert IDs (low16=eid, high16=cluster_id)
+shared float lds_route_w[16];     //    64 B: staged Top-K routing weights (already scaled once)
+
+// Branchless ALU MXFP4 E2M1 decode (zero VGPR LUT spilling on RDNA 2)
+float decode_e2m1(uint nib) {
+    uint s = (nib >> 3u) & 1u;
+    uint e = (nib >> 1u) & 3u;
+    uint m = nib & 1u;
+    uint shift = max(e, 1u) - 1u;
+    float scale = float(1u << shift);
+    float mant = (e == 0u) ? (float(m) * 0.5f) : fma(float(m), 0.5f, 1.0f);
+    float val = mant * scale;
+    return (s != 0u) ? -val : val;
+}
+
+// Exact OCP UE8M0 shared block exponent decode (255 -> 0.0 NaN guard, 0 -> 2^-127)
+float decode_e8m0(uint u) {
+    if (u == 255u) return 0.0f;
+    if (u == 0u)   return exp2(-127.0f);
+    return uintBitsToFloat(u << 23u);
+}
+
+// Compressed QAWM/MXFP4 block layout (5 uints per 32-element block):
+//   word 0: bits[7:0]=E8M0 core scale, bits[15:8]=E8M0 residual scale, bits[31:16]=FP16 centroid bias
+//   words 1..4: 32 packed 4-bit E2M1 nibbles (8 nibbles per uint)
+float decode_qawm_mxfp4_elem(uint word_meta, uint word_nib, uint elem_in_word) {
+    float core_sc = decode_e8m0(word_meta & 0xFFu);
+    float res_sc  = decode_e8m0((word_meta >> 8u) & 0xFFu);
+    vec2  bias_p  = unpackHalf2x16(word_meta >> 16u);
+    uint  nib     = (word_nib >> (elem_in_word * 4u)) & 0xFu;
+    float w_core  = decode_e2m1(nib) * core_sc;
+    float sgn_res = ((nib & 8u) != 0u) ? -res_sc : res_sc;
+    return fma(1.0f, w_core, bias_p.x + sgn_res);
+}
+
+void main() {
+    const uint tid     = gl_LocalInvocationID.x; // 0..127
+    const uint wave_id = tid >> 5u;              // 0..3
+    const uint lane    = tid & 31u;              // 0..31
+    const uint rb      = min(pc.basis_rank, 256u);
+    const bool pre_z   = (pc.flags & 1u) != 0u;
+    const bool accum_y = (pc.flags & 2u) != 0u;
+    const bool raw_f32 = (pc.flags & 4u) != 0u;
+
+    // Stage 1: Compute shared input basis projection z = basis_w * x_in (4 waves cooperate)
+    if (pre_z) {
+        for (uint b = tid; b < rb; b += 128u) {
+            lds_z[b >> 5u][b & 31u] = x_in[b];
+        }
+    } else {
+        for (uint b = wave_id; b < rb; b += 4u) {
+            const uint base = b * pc.in_dim;
+            float acc = 0.0f;
+            for (uint j = lane; j < pc.in_dim; j += 32u) {
+                acc = fma(basis_w[base + j], x_in[j], acc);
+            }
+            const float zb = subgroupAdd(acc);
+            if (lane == 0u) {
+                lds_z[b >> 5u][b & 31u] = zb;
+            }
+        }
+    }
+
+    // Stage routing metadata for up to 16 active experts in LDS (single route_scale already in rm.y)
+    if (tid < min(pc.top_k, 16u)) {
+        const uvec2 rm = route_meta[tid];
+        lds_route_id[tid] = rm.x;
+        lds_route_w[tid]  = uintBitsToFloat(rm.y);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    // Each Wave32 owns 1 output row o (4 output rows per 128-thread workgroup)
+    const uint o = gl_WorkGroupID.x * 4u + wave_id;
+    const uint rb_blocks = (rb + 31u) >> 5u;
+    const uint inter_blocks = (pc.inter_dim + 31u) >> 5u;
+    float y_acc = 0.0f;
+
+    // Stage 2: Fused Top-K Gate + Up + DeepSeek Asymmetric Clamped SwiGLU + W2 Down-Projection
+    for (uint k = 0u; k < pc.top_k; ++k) {
+        uint  eid = 0u;
+        float rw  = 0.0f;
+        if (k < 16u) {
+            eid = lds_route_id[k];
+            rw  = lds_route_w[k];
+        } else {
+            const uvec2 rm = route_meta[k];
+            eid = rm.x;
+            rw  = uintBitsToFloat(rm.y);
+        }
+
+        const uint w13_exp_base = raw_f32 ? (eid * pc.inter_dim * rb)
+                                          : (eid * pc.inter_dim * rb_blocks * 5u);
+        const uint w2_row_base  = raw_f32 ? ((eid * pc.out_dim + o) * pc.inter_dim)
+                                          : ((eid * pc.out_dim + o) * inter_blocks * 5u);
+
+        for (uint h_base = 0u; h_base < pc.inter_dim; h_base += 128u) {
+            const uint h = h_base + tid;
+            float act_val = 0.0f;
+            if (h < pc.inter_dim) {
+                float g = 0.0f;
+                float u = 0.0f;
+                if (raw_f32) {
+                    const uint row_off = w13_exp_base + h * rb;
+                    for (uint b = 0u; b < rb; ++b) {
+                        const float zb = lds_z[b >> 5u][b & 31u];
+                        g = fma(uintBitsToFloat(expert_w1_packed[row_off + b]), zb, g);
+                        u = fma(uintBitsToFloat(expert_w3_packed[row_off + b]), zb, u);
+                    }
+                } else {
+                    const uint row_off = w13_exp_base + h * rb_blocks * 5u;
+                    for (uint blk = 0u; blk < rb_blocks; ++blk) {
+                        const uint boff = row_off + blk * 5u;
+                        const uint m1 = expert_w1_packed[boff];
+                        const uint m3 = expert_w3_packed[boff];
+                        const uint b0 = blk * 32u;
+                        for (uint w = 0u; w < 4u; ++w) {
+                            const uint pk1 = expert_w1_packed[boff + 1u + w];
+                            const uint pk3 = expert_w3_packed[boff + 1u + w];
+                            for (uint e = 0u; e < 8u; ++e) {
+                                const uint b = b0 + w * 8u + e;
+                                if (b < rb) {
+                                    const float zb = lds_z[b >> 5u][b & 31u];
+                                    g = fma(decode_qawm_mxfp4_elem(m1, pk1, e), zb, g);
+                                    u = fma(decode_qawm_mxfp4_elem(m3, pk3, e), zb, u);
+                                }
+                            }
+                        }
+                    }
+                }
+                const float g_c    = min(g, 10.0f);
+                const float u_c    = clamp(u, -10.0f, 10.0f);
+                const float silu_g = (g_c < -40.0f) ? 0.0f : (g_c / (1.0f + exp(-g_c)));
+                act_val = silu_g * u_c * rw;
+            }
+            lds_act[tid >> 5u][tid & 31u] = act_val;
+            memoryBarrierShared();
+            barrier();
+
+            if (o < pc.out_dim) {
+                const uint h_end = min(128u, pc.inter_dim - h_base);
+                if (raw_f32) {
+                    for (uint dh = lane; dh < h_end; dh += 32u) {
+                        y_acc = fma(uintBitsToFloat(expert_w2_packed[w2_row_base + h_base + dh]),
+                                    lds_act[dh >> 5u][dh & 31u], y_acc);
+                    }
+                } else {
+                    const uint blk_start = h_base >> 5u;
+                    const uint blk_count = (h_end + 31u) >> 5u;
+                    for (uint b_rel = 0u; b_rel < blk_count; ++b_rel) {
+                        const uint boff = w2_row_base + (blk_start + b_rel) * 5u;
+                        const uint m2   = expert_w2_packed[boff];
+                        const uint pk2  = expert_w2_packed[boff + 1u + (lane >> 3u)];
+                        const uint dh   = b_rel * 32u + lane;
+                        if (dh < h_end) {
+                            const float w2v = decode_qawm_mxfp4_elem(m2, pk2, lane & 7u);
+                            y_acc = fma(w2v, lds_act[dh >> 5u][dh & 31u], y_acc);
+                        }
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    // Wave32 subgroup reduction (uniform across all 32 lanes)
+    const float y_sum = subgroupAdd(y_acc);
+    if (lane == 0u && o < pc.out_dim) {
+        y_out[o] = accum_y ? (y_out[o] + y_sum) : y_sum;
+    }
+}

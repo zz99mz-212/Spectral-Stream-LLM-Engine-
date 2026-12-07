@@ -1,0 +1,303 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot     : enable
+
+// Spectral-Stream-CPP v12.0: RDNA 2 Wave32 Fused Gyrokinetic-Clifford-Leech-Plasma GEMV
+//   - 32/32 = 100% active Wave32 lanes (4 lanes/24D block x 8 blocks = 32 lanes, 4x speedup over v11!)
+//   - Supports Mode 1 (2.00 bpw), Mode 2 (8-level + FP16), AND Mode 3 / Mode 1-G (shared-96 FP16 + 4b gain)
+//   - Supports has_tail==1 (legacy CSR) AND has_tail==2 (compact 4 B Delta-COO via subgroupInclusiveAdd!)
+//   - LDS: s_x[192] (768 B) + s_y[16] (64 B) + s_u[256] (1,024 B) = 1,856 B <= 4,224 B <= 8,192 B
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform GkpV11Consts {
+    uint rows;
+    uint cols;
+    uint blocks_per_row;
+    uint base_mode;     // 1 = Leech-24 2.00 bpw, 2 = Leech-24 8-level, 3 = Mode 1-G
+    uint left_stages;   // <= 2
+    uint right_stages;  // <= 2
+    uint r_out;         // guiding-center output rank (<= 256)
+    uint has_tail;      // 0 = none, 1 = CSR (tail_row_ptr + tail_col_val), 2 = 4B Delta-COO (tail_row_ptr[0]=nnz)
+} pc;
+
+layout(std430, set = 0, binding =  0) readonly  buffer BasePackedBuf { uint  base_words[];    };
+layout(std430, set = 0, binding =  1) readonly  buffer BaseScaleBuf  { uint  base_scales[];   };
+layout(std430, set = 0, binding =  2) readonly  buffer GolayBuf      { uint  golay_lut[];     };
+layout(std430, set = 0, binding =  3) readonly  buffer RightOrbitBuf { uint  right_codes[];   };
+layout(std430, set = 0, binding =  4) readonly  buffer LeftOrbitBuf  { uint  left_codes[];    };
+layout(std430, set = 0, binding =  5) readonly  buffer DiagWarpBuf   { float diag_warp[];     };
+layout(std430, set = 0, binding =  6) readonly  buffer UgcBuf        { float u_gc[];          };
+layout(std430, set = 0, binding =  7) readonly  buffer UcoreBuf      { float u_core[];        };
+layout(std430, set = 0, binding =  8) readonly  buffer TailPtrBuf    { uint  tail_row_ptr[];  };
+layout(std430, set = 0, binding =  9) readonly  buffer TailColValBuf { uint  tail_col_val[];  };
+layout(std430, set = 0, binding = 10) readonly  buffer InputBuf      { float x_in[];          };
+layout(std430, set = 0, binding = 11) writeonly buffer OutputBuf     { float y_out[];         };
+
+shared float s_x[192];  // 768 B
+shared float s_y[16];   //  64 B
+shared float s_u[256];  // 1,024 B (total 1,856 B <= 4,224 B <= 8,192 B)
+
+const uint kLeftProj[12] = uint[12](0u, 1u, 2u, 3u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u);
+const float kFineGain4b[16] = float[16](
+    0.05f, 0.12f, 0.20f, 0.28f, 0.36f, 0.44f, 0.52f, 0.60f,
+    0.67f, 0.73f, 0.79f, 0.84f, 0.89f, 0.93f, 0.97f, 1.00f
+);
+
+vec4 vertex_2T(uint idx) {
+    if (idx < 8u) {
+        float s = (idx < 4u) ? 1.0f : -1.0f;
+        uint a = idx & 3u;
+        return vec4((a == 0u) ? s : 0.0f,
+                    (a == 1u) ? s : 0.0f,
+                    (a == 2u) ? s : 0.0f,
+                    (a == 3u) ? s : 0.0f);
+    }
+    uint bits = idx - 8u;
+    return vec4(
+        ((bits & 8u) != 0u) ? -0.5f : 0.5f,
+        ((bits & 4u) != 0u) ? -0.5f : 0.5f,
+        ((bits & 2u) != 0u) ? -0.5f : 0.5f,
+        ((bits & 1u) != 0u) ? -0.5f : 0.5f);
+}
+
+vec4 qmul(vec4 a, vec4 b) {
+    return vec4(
+        a.x*b.x - a.y*b.y - a.z*b.z - a.w*b.w,
+        a.x*b.y + a.y*b.x + a.z*b.w - a.w*b.z,
+        a.x*b.z - a.y*b.w + a.z*b.x + a.w*b.y,
+        a.x*b.w + a.y*b.z - a.z*b.y + a.w*b.x
+    );
+}
+
+vec4 qconj(vec4 q) { return vec4(q.x, -q.y, -q.z, -q.w); }
+
+vec4 apply_clifford24(uint code, vec4 v, bool transpose_op) {
+    uint li = code / 24u;
+    uint ri = code - li * 24u;
+    vec4 qL = vertex_2T(kLeftProj[li]);
+    vec4 qR = vertex_2T(ri);
+    if (!transpose_op) return qmul(qmul(qL, v), qconj(qR));
+    return qmul(qmul(qconj(qL), v), qR);
+}
+
+uint read_byte_right(uint idx) {
+    return (right_codes[idx >> 2u] >> ((idx & 3u) << 3u)) & 0xFFu;
+}
+
+uint read_byte_left(uint idx) {
+    return (left_codes[idx >> 2u] >> ((idx & 3u) << 3u)) & 0xFFu;
+}
+
+float decode_ufp12(uint u12) {
+    return unpackHalf2x16((u12 & 0x0FFFu) << 3u).x;
+}
+
+float decode_f16_at(uint idx) {
+    vec2 pair = unpackHalf2x16(base_scales[idx >> 1u]);
+    return ((idx & 1u) == 0u) ? pair.x : pair.y;
+}
+
+void main() {
+    uint lane     = gl_LocalInvocationID.x; // 0..31
+    uint wy       = gl_LocalInvocationID.y; // 0..3
+    uint tid      = wy * 32u + lane;        // 0..127
+    uint row_base = gl_WorkGroupID.x * 16u;
+    uint r_out_c  = min(pc.r_out, 256u);
+    uint grp96_per_row = (pc.blocks_per_row + 3u) >> 2u;
+
+    for (uint i = tid; i < r_out_c; i += 128u) {
+        s_u[i] = u_core[i];
+    }
+    if (tid < 16u) s_y[tid] = 0.0f;
+    memoryBarrierShared();
+    barrier();
+
+    float row_acc[4] = float[4](0.0f, 0.0f, 0.0f, 0.0f);
+    uint rq_dim = pc.cols >> 2u;
+
+    for (uint c_tile = 0u; c_tile < pc.cols; c_tile += 192u) {
+        uint tile_len = min(192u, pc.cols - c_tile);
+        for (uint i = tid; i < tile_len; i += 128u) {
+            s_x[i] = x_in[c_tile + i];
+        }
+        memoryBarrierShared();
+        barrier();
+
+        uint r_stages = min(pc.right_stages, 2u);
+        for (uint iter = 0u; iter < r_stages; ++iter) {
+            uint s      = r_stages - 1u - iter;
+            uint stride = 1u << (2u * s);
+            uint step   = stride << 2u;
+            uint quads  = tile_len >> 2u;
+            if (step <= tile_len && tid < quads) {
+                uint grp = tid / stride;
+                uint j   = tid - grp * stride;
+                uint i0  = grp * step + j;
+                uint g_global = (c_tile >> 2u) + tid;
+                uint code = read_byte_right(s * rq_dim + g_global);
+                vec4 v = vec4(s_x[i0], s_x[i0 + stride], s_x[i0 + 2u * stride], s_x[i0 + 3u * stride]);
+                v = apply_clifford24(code, v, true);
+                s_x[i0]               = v.x;
+                s_x[i0 + stride]      = v.y;
+                s_x[i0 + 2u * stride] = v.z;
+                s_x[i0 + 3u * stride] = v.w;
+            }
+            memoryBarrierShared();
+            barrier();
+        }
+
+        // 100% Wave32 utilization: 8 blocks of 24D x 4 lanes/block = 32/32 active lanes!
+        uint blk_start   = c_tile / 24u;
+        uint blk_cnt     = (tile_len + 23u) / 24u;
+        uint blk_in_tile = lane >> 2u; // 0..7
+        uint sub_lane    = lane & 3u;  // 0..3 -> 6 coordinates per lane
+
+        for (uint k = 0u; k < 4u; ++k) {
+            uint row = row_base + wy * 4u + k;
+            if (row < pc.rows && blk_in_tile < blk_cnt) {
+                uint b  = blk_start + blk_in_tile;
+                uint bi = row * pc.blocks_per_row + b;
+                uint g_idx = 0u, b_bits = 0u, c_bits = 0u;
+                float sc = 0.0f;
+
+                if (pc.base_mode == 1u) {
+                    uint byte_off = bi * 6u;
+                    uint wi = byte_off >> 2u;
+                    uint w0, w1;
+                    if ((byte_off & 2u) == 0u) {
+                        w0 = base_words[wi];
+                        w1 = base_words[wi + 1u] & 0xFFFFu;
+                    } else {
+                        uint a = base_words[wi];
+                        uint d = base_words[wi + 1u];
+                        w0 = (a >> 16u) | (d << 16u);
+                        w1 = d >> 16u;
+                    }
+                    b_bits = w0 & 0x00FFFFFFu;
+                    g_idx  = ((w0 >> 24u) & 0xFFu) | ((w1 & 0x0Fu) << 8u);
+                    sc     = decode_ufp12(w1 >> 4u);
+                } else if (pc.base_mode == 2u) {
+                    uint lo = base_words[bi * 2u];
+                    uint hi = base_words[bi * 2u + 1u];
+                    g_idx  = lo & 0xFFFu;
+                    b_bits = (lo >> 12u) | ((hi & 0x0Fu) << 20u);
+                    c_bits = (hi >> 4u) & 0x00FFFFFFu;
+                    sc     = decode_f16_at(bi);
+                } else {
+                    uint byte_off = bi * 5u;
+                    uint wi       = byte_off >> 2u;
+                    uint sh       = (byte_off & 3u) * 8u;
+                    uint w0       = (sh == 0u)
+                        ? base_words[wi]
+                        : ((base_words[wi] >> sh) | (base_words[wi + 1u] << (32u - sh)));
+                    uint b4_byte  = byte_off + 4u;
+                    uint w1       = (base_words[b4_byte >> 2u] >> ((b4_byte & 3u) * 8u)) & 0xFFu;
+                    b_bits        = w0 & 0x00FFFFFFu;
+                    g_idx         = ((w0 >> 24u) & 0xFFu) | ((w1 & 0x0Fu) << 8u);
+                    sc            = decode_f16_at(row * grp96_per_row + (b >> 2u)) * kFineGain4b[(w1 >> 4u) & 0x0Fu];
+                }
+
+                uint cw     = golay_lut[g_idx & 0xFFFu];
+                uint lc0    = blk_in_tile * 24u;
+                uint cnt    = min(24u, tile_len - lc0);
+                uint i_beg  = sub_lane * 6u;
+                uint i_end  = min(cnt, i_beg + 6u);
+                float sub_dot = 0.0f;
+                if (pc.base_mode != 2u) {
+                    for (uint i = i_beg; i < i_end; ++i) {
+                        float v = -3.0f + 2.0f * float((cw >> i) & 1u) + 4.0f * float((b_bits >> i) & 1u);
+                        sub_dot = fma(v, s_x[lc0 + i], sub_dot);
+                    }
+                } else {
+                    for (uint i = i_beg; i < i_end; ++i) {
+                        float v = -7.0f + 2.0f * float((cw >> i) & 1u)
+                                        + 4.0f * float((b_bits >> i) & 1u)
+                                        + 8.0f * float((c_bits >> i) & 1u);
+                        sub_dot = fma(v, s_x[lc0 + i], sub_dot);
+                    }
+                }
+                row_acc[k] = fma(sub_dot, sc, row_acc[k]);
+            }
+        }
+        barrier();
+    }
+
+    for (uint k = 0u; k < 4u; ++k) {
+        float sum_r = subgroupAdd(row_acc[k]);
+        uint local_r = wy * 4u + k;
+        uint row = row_base + local_r;
+        if (lane == 0u && row < pc.rows) {
+            s_y[local_r] = sum_r * diag_warp[row];
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    uint l_stages = min(pc.left_stages, 2u);
+    uint lq_dim   = pc.rows >> 2u;
+    uint wg_rows  = min(16u, (row_base < pc.rows) ? (pc.rows - row_base) : 0u);
+    for (uint s = 0u; s < l_stages; ++s) {
+        uint stride = 1u << (2u * s);
+        uint step   = stride << 2u;
+        uint quads  = wg_rows >> 2u;
+        if (step <= wg_rows && tid < quads) {
+            uint grp = tid / stride;
+            uint j   = tid - grp * stride;
+            uint i0  = grp * step + j;
+            uint g_global = (row_base >> 2u) + tid;
+            uint code = read_byte_left(s * lq_dim + g_global);
+            vec4 v = vec4(s_y[i0], s_y[i0 + stride], s_y[i0 + 2u * stride], s_y[i0 + 3u * stride]);
+            v = apply_clifford24(code, v, false);
+            s_y[i0]               = v.x;
+            s_y[i0 + stride]      = v.y;
+            s_y[i0 + 2u * stride] = v.z;
+            s_y[i0 + 3u * stride] = v.w;
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    uint delta_nnz = (pc.has_tail == 2u) ? tail_row_ptr[0] : 0u;
+    for (uint k = 0u; k < 4u; ++k) {
+        uint local_r = wy * 4u + k;
+        uint row = row_base + local_r;
+        float extra = 0.0f;
+        if (row < pc.rows) {
+            if (r_out_c > 0u) {
+                uint u_base = row * pc.r_out;
+                for (uint i = lane; i < r_out_c; i += 32u) {
+                    extra = fma(u_gc[u_base + i], s_u[i], extra);
+                }
+            }
+            if (pc.has_tail == 1u) {
+                uint p0 = tail_row_ptr[row];
+                uint p1 = tail_row_ptr[row + 1u];
+                for (uint idx = p0 + lane; idx < p1; idx += 32u) {
+                    uint packed = tail_col_val[idx];
+                    uint col    = packed & 0xFFFFu;
+                    float val   = unpackHalf2x16(packed >> 16u).x;
+                    extra = fma(val, x_in[col], extra);
+                }
+            } else if (pc.has_tail == 2u && delta_nnz > 0u) {
+                uint running_base = 0u;
+                uint row_start    = row * pc.cols;
+                uint row_end      = row_start + pc.cols;
+                for (uint base = 0u; base < delta_nnz; base += 32u) {
+                    uint idx    = base + lane;
+                    uint packed = (idx < delta_nnz) ? tail_col_val[idx] : 0u;
+                    uint d      = packed & 0xFFFFu;
+                    uint lin    = running_base + subgroupInclusiveAdd(d);
+                    running_base = subgroupBroadcast(lin, 31u);
+                    if (idx < delta_nnz && (packed >> 16u) != 0u && lin >= row_start && lin < row_end) {
+                        float val = unpackHalf2x16(packed >> 16u).x;
+                        extra = fma(val, x_in[lin - row_start], extra);
+                    }
+                }
+            }
+        }
+        float extra_sum = subgroupAdd(extra);
+        if (lane == 0u && row < pc.rows) {
+            y_out[row] = s_y[local_r] + extra_sum;
+        }
+    }
+}

@@ -1,0 +1,159 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+
+// Spectral-Stream-CPP v16.1: RDNA 2 Wave32 Fused ButterflyMoE + Unified Givens/Plimpton-322 LUT GEMV
+//   - Aligned push constants to exact 32 B matching ButterflyV10PushConsts
+//   - Supports flags=0 (int8 angle), flags=1 (4-bit GivensCodebook16), flags=2 (4-bit Plimpton-322 rational Givens)
+//   - Phase 3 Hardening: local_size_y = 4 (128 threads = 4 Wave32s/WG, 100% CU occupancy)
+//     and +1 LDS stride padding (s_x[257], s_y[4][33] = 1,556 B <= 4,096 B, zero bank conflicts)
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform ButterflyConsts {
+    uint  rows;
+    uint  cols;
+    uint  expert_id;
+    uint  left_stages;
+    uint  right_stages;
+    float expert_scale;
+    uint  flags; // 0 = int8 angle, 1 = 4-bit GivensCodebook16, 2 = 4-bit Plimpton-322
+    uint  pad1;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly  buffer BaseBuf       { uint      packed_ternary[]; };
+layout(std430, set = 0, binding = 1) readonly  buffer ScaleBuf      { float16_t row_scales[];     };
+layout(std430, set = 0, binding = 2) readonly  buffer RightOrbitBuf { uint      right_u32[];      };
+layout(std430, set = 0, binding = 3) readonly  buffer LeftOrbitBuf  { uint      left_u32[];       };
+layout(std430, set = 0, binding = 4) readonly  buffer InputBuf      { float     x_in[];           };
+layout(std430, set = 0, binding = 5) writeonly buffer OutputBuf     { float     y_out[];          };
+
+// +1 LDS stride padding eliminates RDNA 2 32-bank conflicts (1,556 B total)
+shared float s_x[257];     // 1,028 B
+shared float s_y[4][33];   //   528 B
+
+const float kGivens16_Angles[16] = float[16](
+    -1.450f, -1.100f, -0.800f, -0.550f,
+    -0.360f, -0.210f, -0.100f, -0.025f,
+     0.025f,  0.100f,  0.210f,  0.360f,
+     0.550f,  0.800f,  1.100f,  1.450f
+);
+
+const vec2 kPlimpton322[16] = vec2[16](
+    vec2(0.60000000f, 0.80000000f), vec2(0.38461539f, 0.92307692f),
+    vec2(0.88235294f, 0.47058824f), vec2(0.28000000f, 0.96000000f),
+    vec2(0.72413793f, 0.68965517f), vec2(0.21951220f, 0.97560976f),
+    vec2(0.94594595f, 0.32432432f), vec2(0.18032787f, 0.98360656f),
+    vec2(0.75342466f, 0.65753425f), vec2(0.43820225f, 0.89887640f),
+    vec2(0.90588235f, 0.42352941f), vec2(0.67010309f, 0.74226804f),
+    vec2(0.83486239f, 0.55045872f), vec2(0.70414201f, 0.71005917f),
+    vec2(0.86721992f, 0.49792531f), vec2(0.82206406f, 0.56939502f)
+);
+
+vec2 decode_cs(uint idx, bool is_left, bool transpose_op) {
+    uint mode = pc.flags & 3u;
+    if (mode == 0u) {
+        uint word = is_left ? left_u32[idx >> 2u] : right_u32[idx >> 2u];
+        int q = bitfieldExtract(int(word), int((idx & 3u) << 3u), 8);
+        float ang = (float(q) / 127.0f) * 1.57079632679f;
+        return vec2(cos(ang), transpose_op ? -sin(ang) : sin(ang));
+    } else if (mode == 1u) {
+        uint word = is_left ? left_u32[idx >> 3u] : right_u32[idx >> 3u];
+        uint sym  = (word >> ((idx & 7u) * 4u)) & 0xFu;
+        float ang = kGivens16_Angles[sym];
+        return vec2(cos(ang), transpose_op ? -sin(ang) : sin(ang));
+    } else {
+        uint word = is_left ? left_u32[idx >> 3u] : right_u32[idx >> 3u];
+        uint sym  = (word >> ((idx & 7u) * 4u)) & 0xFu;
+        vec2 cs   = kPlimpton322[sym];
+        return vec2(cs.x, transpose_op ? -cs.y : cs.y);
+    }
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint wy   = gl_LocalInvocationID.y;
+    uint tid  = wy * 32u + lane;
+    uint wave_group = gl_WorkGroupID.x * 4u + wy;
+    uint row  = wave_group * 32u + lane;
+    bool valid_row = (row < pc.rows);
+    uint right_half = pc.cols >> 1u;
+    uint left_half  = pc.rows >> 1u;
+    uint right_exp_off = pc.expert_id * pc.right_stages * right_half;
+    uint left_exp_off  = pc.expert_id * pc.left_stages  * left_half;
+
+    float acc = 0.0f;
+
+    for (uint tile_c = 0u; tile_c < pc.cols; tile_c += 256u) {
+        uint tile_len = min(256u, pc.cols - tile_c);
+        for (uint i = tid; i < tile_len; i += 128u) {
+            s_x[i] = x_in[tile_c + i];
+        }
+        memoryBarrierShared();
+        barrier();
+
+        for (uint iter = 0u; iter < pc.right_stages; ++iter) {
+            uint s = pc.right_stages - 1u - iter;
+            uint stride = 1u << s;
+            if (stride >= tile_len) continue;
+            uint step  = stride << 1u;
+            uint pairs = tile_len >> 1u;
+            for (uint p = tid; p < pairs; p += 128u) {
+                uint grp = p / stride;
+                uint j   = p - grp * stride;
+                uint i0  = grp * step + j;
+                uint i1  = i0 + stride;
+                uint g_global = (tile_c >> 1u) + p;
+                vec2 cs = decode_cs(right_exp_off + s * right_half + g_global, false, true);
+                float a = s_x[i0];
+                float b = s_x[i1];
+                s_x[i0] = cs.x * a - cs.y * b;
+                s_x[i1] = cs.y * a + cs.x * b;
+            }
+            memoryBarrierShared();
+            barrier();
+        }
+
+        if (valid_row) {
+            uint row_base = row * pc.cols + tile_c;
+            for (uint i = 0u; i < tile_len; i += 16u) {
+                uint word = packed_ternary[(row_base + i) >> 4u];
+                for (uint k = 0u; k < 16u && (i + k) < tile_len; ++k) {
+                    uint code = (word >> (k << 1u)) & 3u;
+                    float w = float(int(code) - 1);
+                    acc = fma(w, s_x[i + k], acc);
+                }
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    s_y[wy][lane] = valid_row ? (acc * float(row_scales[row]) * pc.expert_scale) : 0.0f;
+    memoryBarrierShared();
+    barrier();
+
+    for (uint s = 0u; s < pc.left_stages; ++s) {
+        uint stride = 1u << s;
+        if (stride >= 32u) break;
+        uint step = stride << 1u;
+        if (lane < 16u) {
+            uint grp = lane / stride;
+            uint j   = lane - grp * stride;
+            uint i0  = grp * step + j;
+            uint i1  = i0 + stride;
+            uint g_global = (wave_group * 16u) + lane;
+            vec2 cs = decode_cs(left_exp_off + s * left_half + g_global, true, false);
+            float a = s_y[wy][i0];
+            float b = s_y[wy][i1];
+            s_y[wy][i0] = cs.x * a - cs.y * b;
+            s_y[wy][i1] = cs.y * a + cs.x * b;
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    if (valid_row) {
+        y_out[row] = s_y[wy][lane];
+    }
+}

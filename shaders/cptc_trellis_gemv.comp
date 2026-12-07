@@ -1,0 +1,142 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+
+// Spectral-Stream-CPP v12.0: RDNA 2 Wave32 CPTC-256 Trellis GEMV/GEMM
+//   - Supports BOTH legacy row-major stream (flags bit1 == 0) AND
+//     128 B Wave32 SoA interleaved layout (`PackedCptcSoaWave32`, flags bit1 == 1)!
+//   - Supports use_lut256_f32 scale=1.0 (flags bit0) vs kCptcLutScale=3.20/127.0 (flags bit2)
+//   - LDS: s_lut[256] (1,024 B) + s_x[64] (256 B) = 1,280 B <= 4,096 B <= 8,192 B
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform CptcConsts {
+    uint rows;
+    uint cols;
+    uint batch_m;
+    uint bpw;              // 2, 3, or 4
+    uint state_bits;       // 6..16
+    uint row_stream_bytes; // (cols * bpw + 7) / 8 (for SoA: words_per_row * 4)
+    uint groups_per_row;   // (cols + 63) / 64
+    uint flags;            // bit0: use_row_init_states, bit1: Wave32 128B SoA layout, bit2: apply kCptcLutScale
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly  buffer StreamBuf    { uint      packed_stream[];    };
+layout(std430, set = 0, binding = 1) readonly  buffer ScaleBuf     { float16_t group_scales_f16[]; };
+layout(std430, set = 0, binding = 2) readonly  buffer InitStateBuf { uint      row_init_packed[];  };
+layout(std430, set = 0, binding = 3) readonly  buffer LutBuf       { float     lut256[256];        };
+layout(std430, set = 0, binding = 4) readonly  buffer InputBuf     { float     x[];                };
+layout(std430, set = 0, binding = 5) writeonly buffer OutputBuf    { float     y[];                };
+
+shared float s_lut[256]; // 1,024 B
+shared float s_x[64];    // 256 B (total 1,280 B <= 4,096 B)
+
+void main() {
+    uint m = gl_WorkGroupID.y;
+    if (m >= pc.batch_m) return;
+
+    uint lane = gl_LocalInvocationID.x;
+    uint wy   = gl_LocalInvocationID.y;
+    uint tid  = wy * 32u + lane;
+    uint row  = gl_WorkGroupID.x * 128u + tid;
+    bool valid_row = (row < pc.rows);
+
+    for (uint i = tid; i < 256u; i += 128u) {
+        s_lut[i] = lut256[i];
+    }
+    memoryBarrierShared();
+    barrier();
+
+    uint bpw   = clamp(pc.bpw, 2u, 4u);
+    uint kmask = (1u << bpw) - 1u;
+    uint smask = (pc.state_bits >= 32u) ? 0xFFFFFFFFu : ((1u << pc.state_bits) - 1u);
+    bool is_soa = (pc.flags & 2u) != 0u;
+    float lut_sc = ((pc.flags & 4u) != 0u) ? (3.20f / 127.0f) : 1.0f;
+
+    uint st = 0u;
+    uint cur_word_idx = 0u;
+    uint bit_off      = 0u;
+    uint cur_word     = 0u;
+
+    uint rb = row >> 5u;
+    uint words_per_row = (pc.row_stream_bytes + 3u) >> 2u;
+
+    if (valid_row) {
+        if ((pc.flags & 1u) != 0u) {
+            uint packed_init = row_init_packed[row >> 1u];
+            st = ((row & 1u) == 0u) ? (packed_init & 0xFFFFu) : (packed_init >> 16u);
+            st &= smask;
+        }
+        if (is_soa) {
+            cur_word_idx = 0u;
+            bit_off      = 0u;
+            if (pc.cols > 0u) {
+                cur_word = packed_stream[(rb * words_per_row) * 32u + lane];
+            }
+        } else {
+            uint row_byte_base = row * pc.row_stream_bytes;
+            cur_word_idx = row_byte_base >> 2u;
+            bit_off      = (row_byte_base & 3u) << 3u;
+            if (pc.cols > 0u) {
+                cur_word = packed_stream[cur_word_idx];
+            }
+        }
+    }
+
+    uint x_batch_base   = m * pc.cols;
+    uint scale_row_base = row * pc.groups_per_row;
+    float row_sum = 0.0f;
+
+    for (uint g = 0u; g < pc.groups_per_row; ++g) {
+        uint c0   = g << 6u;
+        uint glen = min(64u, pc.cols - c0);
+
+        if (tid < glen) {
+            s_x[tid] = x[x_batch_base + c0 + tid];
+        }
+        memoryBarrierShared();
+        barrier();
+
+        if (valid_row) {
+            float gsum = 0.0f;
+            for (uint lc = 0u; lc < glen; ++lc) {
+                uint sym;
+                if (bit_off + bpw <= 32u) {
+                    sym = (cur_word >> bit_off) & kmask;
+                    bit_off += bpw;
+                    if (bit_off == 32u) {
+                        bit_off = 0u;
+                        ++cur_word_idx;
+                        if (c0 + lc + 1u < pc.cols) {
+                            cur_word = is_soa
+                                ? packed_stream[(rb * words_per_row + cur_word_idx) * 32u + lane]
+                                : packed_stream[cur_word_idx];
+                        }
+                    }
+                } else {
+                    uint next_word = is_soa
+                        ? packed_stream[(rb * words_per_row + cur_word_idx + 1u) * 32u + lane]
+                        : packed_stream[cur_word_idx + 1u];
+                    sym = ((cur_word >> bit_off) | (next_word << (32u - bit_off))) & kmask;
+                    cur_word = next_word;
+                    ++cur_word_idx;
+                    bit_off = (bit_off + bpw) - 32u;
+                }
+
+                st = ((st << bpw) | sym) & smask;
+                uint h = (st & 0xFFFFu) * 0x9E3779B1u;
+                h = ((h >> 16u) ^ h) * 0x85EBCA6Bu;
+                uint idx = (h >> 24u) & 255u;
+                gsum = fma(s_lut[idx], s_x[lc], gsum);
+            }
+            float sc = is_soa
+                ? float(group_scales_f16[(rb * pc.groups_per_row + g) * 32u + lane])
+                : float(group_scales_f16[scale_row_base + g]);
+            row_sum = fma(gsum, sc * lut_sc, row_sum);
+        }
+        barrier();
+    }
+
+    if (valid_row) {
+        y[m * pc.rows + row] = row_sum;
+    }
+}

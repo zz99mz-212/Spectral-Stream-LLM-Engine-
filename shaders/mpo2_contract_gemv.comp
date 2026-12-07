@@ -1,0 +1,204 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Spectral-Stream-CPP v16.1: RDNA 2 Wave32 Full-Rank Activation-Whitened MPO2 Contraction
+//   W[(i1,i2), (j1,j2)] = sum_{alpha=0}^{chi-1} lambda[alpha] * G1[alpha, i1, j1] * G2[alpha, i2, j2]
+//   Stage 0: T[alpha, i2, j1] = lambda[alpha] * sum_{j2=0}^{n2-1} G2[alpha, i2, j2] * x[j1 * n2 + j2]
+//   Stage 1: y[i1 * m2 + i2]  = sum_{alpha, j1} G1[alpha, i1, j1] * T[alpha, i2, j1]
+// Supports 1, 2, 3, 4-bit Lloyd-Max quantized cores (plus FP32 direct core mode when bits==0).
+// Phase 3 Hardening: Deleted dead 6.2 KiB lds_x_tile[48][33] (0 B LDS -> max occupancy on RX 6600!).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform Mpo2PushConstants {
+    uint m1;        // Outer row factor
+    uint m2;        // Inner row factor (m2_eff for 3-core)
+    uint n1;        // Outer col factor
+    uint n2;        // Inner col factor (n2_eff for 3-core)
+    uint chi;       // Bond dimension (1..512)
+    uint stage;     // 0 = Core 2 contraction, 1 = Core 1 contraction
+    uint bits_g1;   // Quantization bits of G1 (1, 2, 3, 4, or 0=FP32)
+    uint bits_g2;   // Quantization bits of G2 (1, 2, 3, 4, or 0=FP32)
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer InXBuf   { float x_in[];     };
+layout(set = 0, binding = 1, std430) readonly  buffer Core2Buf { uint  g2_u32[];   };
+layout(set = 0, binding = 2, std430) readonly  buffer Core1Buf { uint  g1_u32[];   };
+layout(set = 0, binding = 3, std430) readonly  buffer ScaleBuf { float meta_f32[]; }; // [0..chi-1]=lambda, [chi..2*chi-1]=g2_sc, [2*chi..3*chi-1]=g1_sc
+layout(set = 0, binding = 4, std430) buffer           MidTBuf  { float t_mid[];    }; // [chi * m2 * n1]
+layout(set = 0, binding = 5, std430) writeonly buffer OutYBuf  { float y_out[];    };
+
+const float LLOYD1[2]  = float[2](-1.0f, 1.0f);
+const float LLOYD2[4]  = float[4](-1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f);
+const float LLOYD3[8]  = float[8](
+    -2.1519f, -1.3439f, -0.7560f, -0.2451f, 0.2451f, 0.7560f, 1.3439f, 2.1519f
+);
+const float LLOYD4[16] = float[16](
+    -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
+     0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f
+);
+
+uint words_for_row(uint n_len, uint bits) {
+    if (bits == 0u) return n_len;
+    if (bits == 1u) return (n_len + 31u) >> 5u;
+    if (bits == 2u) return (n_len + 15u) >> 4u;
+    if (bits == 3u) return (n_len + 9u) / 10u;
+    return (n_len + 7u) >> 3u;
+}
+
+float dot_core2_slice(uint base_w, uint n_len, uint bits, uint j1, uint lane) {
+    float acc = 0.0f;
+    uint x_off = j1 * n_len;
+    if (bits == 0u) {
+        for (uint j2 = lane; j2 < n_len; j2 += 32u) {
+            acc = fma(uintBitsToFloat(g2_u32[base_w + j2]), x_in[x_off + j2], acc);
+        }
+    } else if (bits == 1u) {
+        uint nw = (n_len + 31u) >> 5u;
+        for (uint w = lane; w < nw; w += 32u) {
+            uint pk = g2_u32[base_w + w];
+            uint j0 = w * 32u;
+            for (uint s = 0u; s < 32u; ++s) {
+                uint j2 = j0 + s;
+                if (j2 < n_len) {
+                    float v = ((pk >> s) & 1u) != 0u ? 1.0f : -1.0f;
+                    acc = fma(v, x_in[x_off + j2], acc);
+                }
+            }
+        }
+    } else if (bits == 2u) {
+        uint nw = (n_len + 15u) >> 4u;
+        for (uint w = lane; w < nw; w += 32u) {
+            uint pk = g2_u32[base_w + w];
+            uint j0 = w * 16u;
+            for (uint s = 0u; s < 16u; ++s) {
+                uint j2 = j0 + s;
+                if (j2 < n_len) {
+                    acc = fma(LLOYD2[(pk >> (s * 2u)) & 3u], x_in[x_off + j2], acc);
+                }
+            }
+        }
+    } else if (bits == 3u) {
+        uint nw = (n_len + 9u) / 10u;
+        for (uint w = lane; w < nw; w += 32u) {
+            uint pk = g2_u32[base_w + w];
+            uint j0 = w * 10u;
+            for (uint s = 0u; s < 10u; ++s) {
+                uint j2 = j0 + s;
+                if (j2 < n_len) {
+                    acc = fma(LLOYD3[(pk >> (s * 3u)) & 7u], x_in[x_off + j2], acc);
+                }
+            }
+        }
+    } else {
+        uint nw = (n_len + 7u) >> 3u;
+        for (uint w = lane; w < nw; w += 32u) {
+            uint pk = g2_u32[base_w + w];
+            uint j0 = w * 8u;
+            for (uint s = 0u; s < 8u; ++s) {
+                uint j2 = j0 + s;
+                if (j2 < n_len) {
+                    acc = fma(LLOYD4[(pk >> (s * 4u)) & 15u], x_in[x_off + j2], acc);
+                }
+            }
+        }
+    }
+    return subgroupAdd(acc);
+}
+
+float dot_core1_slice(uint base_w, uint n_len, uint bits, uint t_base, uint lane) {
+    float acc = 0.0f;
+    if (bits == 0u) {
+        for (uint j1 = lane; j1 < n_len; j1 += 32u) {
+            acc = fma(uintBitsToFloat(g1_u32[base_w + j1]), t_mid[t_base + j1], acc);
+        }
+    } else if (bits == 1u) {
+        uint nw = (n_len + 31u) >> 5u;
+        for (uint w = lane; w < nw; w += 32u) {
+            uint pk = g1_u32[base_w + w];
+            uint j0 = w * 32u;
+            for (uint s = 0u; s < 32u; ++s) {
+                uint j1 = j0 + s;
+                if (j1 < n_len) {
+                    float v = ((pk >> s) & 1u) != 0u ? 1.0f : -1.0f;
+                    acc = fma(v, t_mid[t_base + j1], acc);
+                }
+            }
+        }
+    } else if (bits == 2u) {
+        uint nw = (n_len + 15u) >> 4u;
+        for (uint w = lane; w < nw; w += 32u) {
+            uint pk = g1_u32[base_w + w];
+            uint j0 = w * 16u;
+            for (uint s = 0u; s < 16u; ++s) {
+                uint j1 = j0 + s;
+                if (j1 < n_len) {
+                    acc = fma(LLOYD2[(pk >> (s * 2u)) & 3u], t_mid[t_base + j1], acc);
+                }
+            }
+        }
+    } else if (bits == 3u) {
+        uint nw = (n_len + 9u) / 10u;
+        for (uint w = lane; w < nw; w += 32u) {
+            uint pk = g1_u32[base_w + w];
+            uint j0 = w * 10u;
+            for (uint s = 0u; s < 10u; ++s) {
+                uint j1 = j0 + s;
+                if (j1 < n_len) {
+                    acc = fma(LLOYD3[(pk >> (s * 3u)) & 7u], t_mid[t_base + j1], acc);
+                }
+            }
+        }
+    } else {
+        uint nw = (n_len + 7u) >> 3u;
+        for (uint w = lane; w < nw; w += 32u) {
+            uint pk = g1_u32[base_w + w];
+            uint j0 = w * 8u;
+            for (uint s = 0u; s < 8u; ++s) {
+                uint j1 = j0 + s;
+                if (j1 < n_len) {
+                    acc = fma(LLOYD4[(pk >> (s * 4u)) & 15u], t_mid[t_base + j1], acc);
+                }
+            }
+        }
+    }
+    return subgroupAdd(acc);
+}
+
+void main() {
+    uint lane    = gl_LocalInvocationID.x;
+    uint wave_id = gl_LocalInvocationID.y;
+
+    if (pc.stage == 0u) {
+        uint flat_task = gl_WorkGroupID.x * 4u + wave_id;
+        uint total     = pc.chi * pc.m2 * pc.n1;
+        if (flat_task >= total) return;
+
+        uint j1    = flat_task % pc.n1;
+        uint tmp   = flat_task / pc.n1;
+        uint i2    = tmp % pc.m2;
+        uint alpha = tmp / pc.m2;
+
+        float lam_g2  = meta_f32[alpha] * meta_f32[pc.chi + alpha];
+        uint row_words = words_for_row(pc.n2, pc.bits_g2);
+        uint base_w    = (alpha * pc.m2 + i2) * row_words;
+        float sum      = dot_core2_slice(base_w, pc.n2, pc.bits_g2, j1, lane) * lam_g2;
+        if (lane == 0u) t_mid[flat_task] = sum;
+    } else {
+        uint row = gl_WorkGroupID.x * 4u + wave_id;
+        if (row >= pc.m1 * pc.m2) return;
+        uint i1 = row / pc.m2;
+        uint i2 = row % pc.m2;
+
+        float acc = 0.0f;
+        uint row_words = words_for_row(pc.n1, pc.bits_g1);
+        for (uint alpha = 0u; alpha < pc.chi; ++alpha) {
+            float g1_sc = meta_f32[2u * pc.chi + alpha];
+            uint base_w = (alpha * pc.m1 + i1) * row_words;
+            uint t_base = (alpha * pc.m2 + i2) * pc.n1;
+            float a_sum = dot_core1_slice(base_w, pc.n1, pc.bits_g1, t_base, lane);
+            acc = fma(a_sum, g1_sc, acc);
+        }
+        if (lane == 0u) y_out[row] = acc;
+    }
+}

@@ -1,0 +1,142 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Spectral-Stream-CPP v12.0: RDNA 2 Wave32 24D Leech Lattice (\Lambda_24) LLVQ GEMV
+//   - Shrunk LDS strictly to 3,072 B <= 8,192 B (from 16,384 B -> 8 WGs/CU on RX 6600!)
+//   - Aligned push constants to exact 32 B matching C++ Leech24PushConsts (fixes B-16!)
+//   - Supports Mode 1 (2.00 bpw ufp12), Mode 2 (8-level + FP16), AND Mode 3 / Mode 1-G (1.833 bpw shared-96 FP16 + 4-bit fine gain!)
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform Leech24Consts {
+    uint rows;
+    uint cols;
+    uint blocks_per_row;
+    uint mode;     // 1 = 2.00 bpw ufp12, 2 = 8-level + FP16, 3 = Mode 1-G (shared-96 FP16 + 4-bit gain)
+    uint batch_m;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly  buffer PackedBuf { uint  packed_words[]; };
+layout(std430, set = 0, binding = 1) readonly  buffer ScaleBuf  { uint  scales_f16x2[]; };
+layout(std430, set = 0, binding = 2) readonly  buffer GolayBuf  { uint  golay_lut[];    };
+layout(std430, set = 0, binding = 3) readonly  buffer InputBuf  { float x[];            };
+layout(std430, set = 0, binding = 4) writeonly buffer OutputBuf { float y[];            };
+
+// 768 * 4 B = 3,072 B LDS <= 8,192 B: caches 32 blocks of 24D activations across all 8 Wave32 rows!
+shared float s_x[768];
+
+const float kFineGain4b[16] = float[16](
+    0.05f, 0.12f, 0.20f, 0.28f, 0.36f, 0.44f, 0.52f, 0.60f,
+    0.67f, 0.73f, 0.79f, 0.84f, 0.89f, 0.93f, 0.97f, 1.00f
+);
+
+float decode_ufp12(uint u12) {
+    return unpackHalf2x16((u12 & 0x0FFFu) << 3u).x;
+}
+
+float decode_f16_at(uint idx) {
+    vec2 pair = unpackHalf2x16(scales_f16x2[idx >> 1u]);
+    return ((idx & 1u) == 0u) ? pair.x : pair.y;
+}
+
+void main() {
+    uint tid  = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint wy   = gl_LocalInvocationID.y;
+    uint m    = gl_WorkGroupID.y;
+    if (m >= pc.batch_m) return;
+
+    uint row = gl_WorkGroupID.x * 8u + wy;
+    bool valid_row = (row < pc.rows);
+    uint x_base = m * pc.cols;
+    uint row_blk_base = row * pc.blocks_per_row;
+    uint grp96_per_row = (pc.blocks_per_row + 3u) >> 2u;
+
+    float acc = 0.0f;
+
+    // Tile across 32 Leech-24 blocks (768 floats) per step -> 1 block per lane (32/32 active!)
+    for (uint blk_base = 0u; blk_base < pc.blocks_per_row; blk_base += 32u) {
+        uint c_tile = blk_base * 24u;
+        uint c_len  = min(768u, pc.cols - c_tile);
+        for (uint i = tid; i < c_len; i += 256u) {
+            s_x[i] = x[x_base + c_tile + i];
+        }
+        memoryBarrierShared();
+        barrier();
+
+        uint b = blk_base + lane;
+        if (valid_row && b < pc.blocks_per_row) {
+            uint bi = row_blk_base + b;
+            uint g_idx = 0u;
+            uint b_bits = 0u;
+            uint c_bits = 0u;
+            float sc = 0.0f;
+
+            if (pc.mode == 1u) {
+                uint byte_off = bi * 6u;
+                uint wi = byte_off >> 2u;
+                uint w0, w1;
+                if ((byte_off & 2u) == 0u) {
+                    w0 = packed_words[wi];
+                    w1 = packed_words[wi + 1u] & 0xFFFFu;
+                } else {
+                    uint a = packed_words[wi];
+                    uint d = packed_words[wi + 1u];
+                    w0 = (a >> 16u) | (d << 16u);
+                    w1 = d >> 16u;
+                }
+                b_bits = w0 & 0x00FFFFFFu;
+                g_idx  = ((w0 >> 24u) & 0xFFu) | ((w1 & 0x0Fu) << 8u);
+                sc     = decode_ufp12(w1 >> 4u);
+            } else if (pc.mode == 2u) {
+                uint lo = packed_words[bi * 2u];
+                uint hi = packed_words[bi * 2u + 1u];
+                g_idx  = lo & 0xFFFu;
+                b_bits = (lo >> 12u) | ((hi & 0x0Fu) << 20u);
+                c_bits = (hi >> 4u) & 0x00FFFFFFu;
+                sc     = decode_f16_at(bi);
+            } else {
+                // Mode 3 / Mode 1-G: 5 bytes/block + 1 FP16 scale per 4 blocks (96 weights)
+                uint byte_off = bi * 5u;
+                uint wi       = byte_off >> 2u;
+                uint sh       = (byte_off & 3u) * 8u;
+                uint w0       = (sh == 0u)
+                    ? packed_words[wi]
+                    : ((packed_words[wi] >> sh) | (packed_words[wi + 1u] << (32u - sh)));
+                uint b4_byte  = byte_off + 4u;
+                uint w1       = (packed_words[b4_byte >> 2u] >> ((b4_byte & 3u) * 8u)) & 0xFFu;
+                b_bits        = w0 & 0x00FFFFFFu;
+                g_idx         = ((w0 >> 24u) & 0xFFu) | ((w1 & 0x0Fu) << 8u);
+                float grp_sc  = decode_f16_at(row * grp96_per_row + (b >> 2u));
+                sc            = grp_sc * kFineGain4b[(w1 >> 4u) & 0x0Fu];
+            }
+
+            uint cw  = golay_lut[g_idx & 0xFFFu];
+            uint lc0 = lane * 24u;
+            uint cnt = min(24u, c_len - lc0);
+            float blk_dot = 0.0f;
+            if (pc.mode != 2u) {
+                for (uint i = 0u; i < cnt; ++i) {
+                    float v = -3.0f + 2.0f * float((cw >> i) & 1u) + 4.0f * float((b_bits >> i) & 1u);
+                    blk_dot = fma(v, s_x[lc0 + i], blk_dot);
+                }
+            } else {
+                for (uint i = 0u; i < cnt; ++i) {
+                    float v = -7.0f + 2.0f * float((cw >> i) & 1u)
+                                    + 4.0f * float((b_bits >> i) & 1u)
+                                    + 8.0f * float((c_bits >> i) & 1u);
+                    blk_dot = fma(v, s_x[lc0 + i], blk_dot);
+                }
+            }
+            acc = fma(blk_dot, sc, acc);
+        }
+        barrier();
+    }
+
+    float total = subgroupAdd(acc);
+    if (valid_row && lane == 0u) {
+        y[m * pc.rows + row] = total;
+    }
+}

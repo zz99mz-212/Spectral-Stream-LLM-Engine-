@@ -1,0 +1,136 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Spectral-Stream-CPP v16.1 — RDNA 2 Wave32 Fused USLA-v2 Floquet SO(2) + AKOrN Kuramoto-Syntergic Kernel
+// Target: AMD Radeon RX 6600 (gfx1032, RDNA 2 Wave32, 4 Waves/WG = 128 threads/WG, 100% CU occupancy)
+// Performs exact norm-preserving 2D phasor Kuramoto phase-synchronization across M <= 4 superposition
+// branches + period-p Floquet subharmonic band kick and computes exact Syntergic Order Parameter R_syn.
+// Phase 3 Hardening: local_size_y = 4, +1 padded LDS, memoryBarrierShared() before barrier().
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint  hidden_dim;      // D (even)
+    uint  num_branches;    // M in {1, 2, 4}
+    uint  num_bands;       // Floquet/Kuramoto frequency bands (default 64)
+    uint  pass_idx;        // Loop pass index k
+    uint  floquet_period;  // Period p in {1, 2, 3, 4}
+    float base_kappa;      // Kuramoto coupling strength * router kappa_scale
+    float floquet_dir;     // +1.0 forward, -1.0 inverse, 0.0 skip Floquet
+    uint  pad0;            // Explicit 32 B alignment parity with UslaV2PushConsts
+} pc;
+
+// Coalesced 64-bit vec2 phasor-pair layout: [M * (D/2)] -> identical byte layout to float[M * D]
+layout(std430, binding = 0) buffer BranchesBuf {
+    vec2 branches[];       // [M * (D / 2)]
+};
+
+layout(std430, binding = 1) readonly buffer FloquetAnglesBuf {
+    float floquet_angles[]; // [num_bands]
+};
+
+layout(std430, binding = 2) readonly buffer KuramotoOmegaBuf {
+    float kuramoto_omega[]; // [M * num_bands]
+};
+
+layout(std430, binding = 3) readonly buffer KuramotoKappaBuf {
+    float kuramoto_kappa[]; // [num_bands]
+};
+
+layout(std430, binding = 4) buffer TelemetryOutBuf {
+    float out_r_syn_partial[]; // [num_workgroups] partial sums of R_syn
+};
+
+shared float s_wave_r_syn[33]; // 132 B bank-free LDS (strictly <= 8,192 B RDNA 2 budget)
+
+void main() {
+    const uint pairs = pc.hidden_dim >> 1u;
+    const uint lane  = gl_LocalInvocationID.x;
+    const uint wy    = gl_LocalInvocationID.y;
+    const uint lid   = wy * 32u + lane;
+    const uint gid   = gl_WorkGroupID.x * 128u + lid;
+    const uint M     = clamp(pc.num_branches, 1u, 4u);
+    const uint nb    = max(pc.num_bands, 1u);
+
+    float local_r_j = 0.0;
+
+    if (gid < pairs) {
+        const uint band = min((gid * nb) / max(pairs, 1u), nb - 1u);
+        const float k_j = pc.base_kappa * kuramoto_kappa[band];
+        const float inv_M = 1.0 / float(M);
+
+        // Hoist loop-invariant Floquet SO(2) kick trig outside the M-branch loop (4x fewer trig ops)
+        const bool do_floq = (pc.floquet_dir != 0.0 && pc.floquet_period > 1u);
+        float fl_c = 1.0;
+        float fl_s = 0.0;
+        if (do_floq) {
+            const float base_kick = 6.28318530718 * float(pc.pass_idx % pc.floquet_period) / float(pc.floquet_period);
+            const float ang = pc.floquet_dir * (base_kick + floquet_angles[band]);
+            fl_c = cos(ang);
+            fl_s = sin(ang);
+        }
+
+        float ux[4];
+        float uy[4];
+        float r_inv[4];
+        float cx = 0.0;
+        float cy = 0.0;
+
+        for (uint m = 0u; m < M; ++m) {
+            // Coalesced 64-bit load (buffer_load_dwordx2 across Wave32)
+            vec2 p = branches[m * pairs + gid];
+
+            // Optional Floquet Period-p SO(2) Subharmonic Kick (exact unit norm, native FMA)
+            if (do_floq) {
+                const float rx = fma(fl_c, p.x, -fl_s * p.y);
+                const float ry = fma(fl_s, p.x,  fl_c * p.y);
+                p.x = rx;
+                p.y = ry;
+            }
+
+            const float ri = inversesqrt(fma(p.x, p.x, fma(p.y, p.y, 1e-12)));
+            ux[m] = p.x;
+            uy[m] = p.y;
+            r_inv[m] = ri;
+            cx = fma(p.x, ri, cx);
+            cy = fma(p.y, ri, cy);
+        }
+
+        cx *= inv_M;
+        cy *= inv_M;
+        local_r_j = sqrt(max(0.0, fma(cx, cx, cy * cy)));
+
+        // Branchless AKOrN Kuramoto-Syntergic 2D tangential phase rotation (native FMA + coalesced store)
+        for (uint m = 0u; m < M; ++m) {
+            const uint dst_idx = m * pairs + gid;
+            if (M > 1u) {
+                const float hx = ux[m] * r_inv[m];
+                const float hy = uy[m] * r_inv[m];
+                const float cross = fma(hx, cy, -hy * cx);
+                const float om = kuramoto_omega[m * nb + band];
+                const float s_dth = clamp(fma(k_j, cross, om), -0.5, 0.5);
+                const float c_dth = sqrt(max(0.0, fma(-s_dth, s_dth, 1.0)));
+                const float nx = fma(c_dth, ux[m], -s_dth * uy[m]);
+                const float ny = fma(s_dth, ux[m],  c_dth * uy[m]);
+                branches[dst_idx] = vec2(nx, ny);
+            } else {
+                branches[dst_idx] = vec2(ux[m], uy[m]);
+            }
+        }
+    }
+
+    // RDNA 2 Wave32 subgroup sum reduction + 4-wave workgroup combine
+    const float wave_sum = subgroupAdd(local_r_j);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_wave_r_syn[gl_SubgroupID] = wave_sum;
+    }
+    memoryBarrierShared();
+    barrier();
+    if (lid == 0u) {
+        float wg_sum = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            wg_sum += s_wave_r_syn[s];
+        }
+        out_r_syn_partial[gl_WorkGroupID.x] = wg_sum;
+    }
+}

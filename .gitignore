@@ -1,8 +1,42 @@
+# Build artifacts
+build/
+build-*/
+cmake-build-*/
+*.o
+*.a
+*.so
+*.out
+shaders/*.spv
+
+# Large model weights, archives, and calibration blobs
+*.sstr
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+
+# Credentials, API keys, OAuth tokens, and private keys (NEVER push!)
+.env
+.env.*
+*credentials*.json
+*client_secret*.json
+*service_account*.json
+*token*.json
+*.pem
+*.key
+.gdrive*
+.colab*
+
+# Transient reports, logs, and editor/OS files
+BENCHMARK_REPORT.json
+kg_*.json
+cpg_*.json
+pentad_*.json
+*.log
+*.tmp
+*.tmp.*
+*.swp
+.cache/
+.DS_Store
 __pycache__/
-*.pyc
-.venv/
-.intelligence/
-intelligence/index/audit_log.json
-.pytest_cache/
-.ruff_cache
-models/

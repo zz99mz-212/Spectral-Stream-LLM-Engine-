@@ -1,0 +1,138 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : enable
+#extension GL_KHR_shader_subgroup_shuffle    : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Spectral-Stream-CPP v12.0: RDNA 2 Wave32 Staggered 2x/Layer mHC Sinkhorn-20 Shader
+// Matches `deepseek_ops.hpp` (`mhc_compute_mix_sinkhorn20_scalar/avx2`, `collapse`, `expand`) bit-for-bit:
+//   - Iter 0: row-wise softmax(M) + eps, then col-divide + eps
+//   - Iters 1..19: row-divide + eps, then col-divide + eps
+//   - mode == 0: 4x4 Sinkhorn-20 on h_in[0..15] + 4-stream mixing s_out = comb^T * s_in
+//   - mode == 1: full staggered expand from h_in = {y[24], hc_base[24], hc_scale[3]} + sub_out
+//                -> s_out[o*D + d] = post[o] * sub_out[d] + sum_c comb[c,o] * s_in[c*D + d], writes mix_out[24]
+//   - mode == 2: collapse s_out[d] = sum_c h_in[c] * s_in[c*D + d]
+//   - LDS strictly 2,048 B <= 8,192 B (8 WGs/CU on RX 6600!)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform MhcConsts {
+    uint  hidden_vec4;    // hidden_dim / 4
+    uint  sinkhorn_iters; // 20 for DeepSeek-V4.1-Flash
+    uint  mode;           // 0 = mix_only, 1 = full_sinkhorn20_expand, 2 = collapse
+    uint  hidden_dim;     // D
+    float eps;            // 1e-6f
+    uint  pad0;
+    uint  pad1;
+    uint  pad2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly  buffer HLogits    { float h_in[];     };
+layout(std430, set = 0, binding = 1) readonly  buffer InStreams  { vec4  s_in[];     };
+layout(std430, set = 0, binding = 2) readonly  buffer SubOutBuf  { vec4  sub_out[];  };
+layout(std430, set = 0, binding = 3) writeonly buffer OutStreams { vec4  s_out[];    };
+layout(std430, set = 0, binding = 4) writeonly buffer MixOutBuf  { float mix_out[];  };
+
+// 512 * 4 B = 2,048 B <= 8,192 B
+shared float s_lds[512];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint idx = gl_WorkGroupID.x * 128u + tid;
+
+    if (pc.mode == 2u) {
+        if (tid < 4u) s_lds[tid] = h_in[tid];
+        memoryBarrierShared();
+        barrier();
+        if (idx < pc.hidden_vec4) {
+            uint stride = pc.hidden_vec4;
+            vec4 acc = s_lds[0] * s_in[0u * stride + idx]
+                     + s_lds[1] * s_in[1u * stride + idx]
+                     + s_lds[2] * s_in[2u * stride + idx]
+                     + s_lds[3] * s_in[3u * stride + idx];
+            s_out[idx] = acc;
+        }
+        return;
+    }
+
+    // Compute pre[4], post[4], and 4x4 Sinkhorn-20 comb[16] in Wave32 #0
+    float eps = (pc.eps > 0.0f) ? pc.eps : 1e-6f;
+    if (tid < 16u) {
+        float val = (pc.mode == 0u)
+            ? h_in[tid]
+            : (h_in[48u + 2u] * h_in[8u + tid] + h_in[24u + 8u + tid]);
+
+        // Iter 0: row-wise max across 4 cols (XOR 1 and 2) -> softmax + eps -> col-divide + eps
+        float rmax = max(val, subgroupShuffleXor(val, 1u));
+        rmax = max(rmax, subgroupShuffleXor(rmax, 2u));
+        float h = exp(val - rmax);
+        float rs0 = h + subgroupShuffleXor(h, 1u);
+        rs0 += subgroupShuffleXor(rs0, 2u);
+        h = (h / rs0) + eps;
+
+        float cs0 = h + subgroupShuffleXor(h, 4u);
+        cs0 += subgroupShuffleXor(cs0, 8u);
+        h /= (cs0 + eps);
+
+        // Iters 1..sinkhorn_iters-1: row-divide + eps -> col-divide + eps
+        for (uint it = 1u; it < pc.sinkhorn_iters; ++it) {
+            float rs = h + subgroupShuffleXor(h, 1u);
+            rs += subgroupShuffleXor(rs, 2u);
+            h /= (rs + eps);
+
+            float cs = h + subgroupShuffleXor(h, 4u);
+            cs += subgroupShuffleXor(cs, 8u);
+            h /= (cs + eps);
+        }
+        s_lds[tid] = h; // comb[r*4 + c] at [0..15]
+    }
+    if (pc.mode == 1u && tid >= 16u && tid < 24u) {
+        uint k = tid - 16u;
+        if (k < 4u) {
+            float vp = h_in[48u + 0u] * h_in[k] + h_in[24u + k];
+            s_lds[16u + k] = 1.0f / (1.0f + exp(-vp)); // pre[0..3]
+        } else {
+            uint k2 = k - 4u;
+            float vo = h_in[48u + 1u] * h_in[4u + k2] + h_in[24u + 4u + k2];
+            s_lds[20u + k2] = 2.0f / (1.0f + exp(-vo)); // post[0..3]
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    if (gl_WorkGroupID.x == 0u && pc.mode == 1u) {
+        if (tid < 4u)  mix_out[tid]      = s_lds[16u + tid];
+        if (tid < 4u)  mix_out[4u + tid] = s_lds[20u + tid];
+        if (tid < 16u) mix_out[8u + tid] = s_lds[tid];
+    }
+
+    // comb[c, o] -> s_out[o] = post[o]*sub_out + sum_c comb[c, o] * s_in[c]
+    vec4 c0 = vec4(s_lds[0], s_lds[4], s_lds[ 8], s_lds[12]);
+    vec4 c1 = vec4(s_lds[1], s_lds[5], s_lds[ 9], s_lds[13]);
+    vec4 c2 = vec4(s_lds[2], s_lds[6], s_lds[10], s_lds[14]);
+    vec4 c3 = vec4(s_lds[3], s_lds[7], s_lds[11], s_lds[15]);
+
+    if (idx < pc.hidden_vec4) {
+        uint stride = pc.hidden_vec4;
+        vec4 x0 = s_in[0u * stride + idx];
+        vec4 x1 = s_in[1u * stride + idx];
+        vec4 x2 = s_in[2u * stride + idx];
+        vec4 x3 = s_in[3u * stride + idx];
+
+        vec4 o0 = c0.x * x0 + c0.y * x1 + c0.z * x2 + c0.w * x3;
+        vec4 o1 = c1.x * x0 + c1.y * x1 + c1.z * x2 + c1.w * x3;
+        vec4 o2 = c2.x * x0 + c2.y * x1 + c2.z * x2 + c2.w * x3;
+        vec4 o3 = c3.x * x0 + c3.y * x1 + c3.z * x2 + c3.w * x3;
+
+        if (pc.mode == 1u) {
+            vec4 sub = sub_out[idx];
+            o0 += s_lds[20u] * sub;
+            o1 += s_lds[21u] * sub;
+            o2 += s_lds[22u] * sub;
+            o3 += s_lds[23u] * sub;
+        }
+
+        s_out[0u * stride + idx] = o0;
+        s_out[1u * stride + idx] = o1;
+        s_out[2u * stride + idx] = o2;
+        s_out[3u * stride + idx] = o3;
+    }
+}

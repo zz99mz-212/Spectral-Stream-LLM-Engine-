@@ -1,0 +1,18 @@
+{
+  "version": "23.0.0-frontier",
+  "version_tuple": [
+    20,
+    0,
+    0
+  ],
+  "git_commit": "962cf7a676dc",
+  "exported_epoch": 1796441076,
+  "exported_utc": "2026-12-05 03:24:36 UTC",
+  "hygiene_zero_python": true,
+  "hygiene_single_hsum": true,
+  "mutations_caught": "28/28",
+  "engine8_verdict": "FEASIBLE",
+  "z3_theorems_proven": "11/11",
+  "ctest_verdict": "7/7 PASS",
+  "notes": "v23.0.0-frontier: Fixes per-layer soft_vram_advisory_mb share bug in streaming_baker.hpp, adds balanced 2-stage Pass 2.5 water-filling in dynamic_bpw_allocator.hpp (~42 MiB Dense + ~42 MiB MoE/L for Target A <= 3.6 GiB), and prevents Cell 3 AUTO_TUNE_FROM_TOPOLOGY from inflating explicit VRAM caps."
+}

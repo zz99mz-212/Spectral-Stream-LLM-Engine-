@@ -1,0 +1,222 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Spectral-Stream-CPP v16.1: RDNA 2 Wave32 CSA2 FP4 FlashDecoding Attention
+// Dual-mode preserving 100% Test 88 backward compatibility (6 bindings, 20 B push constants):
+//   - v12.0 DeepSeek-V4.1-Flash CSA2 Mode (head_dim == 512 && (num_kv_heads & 0xFFFF) == 1):
+//       * 1 KV head 512D shared K==V latent (288 B/latent = 64 u32 FP4 E2M1 + 8 u32 FP8 E4M3-16 scales)
+//       * Optional selected_pos[] indirection (num_kv_heads bit 17)
+//       * Exact attn_sink[64] initialization (num_kv_heads bit 18)
+//       * Exact INVERSE RoPE on o[-64:] (dims 448..511, num_kv_heads bit 16)
+//       * Zero LDS spill (16 VGPRs/lane in Wave32)
+//   - Phase 3 Hardening:
+//       * Replaced runtime-indexed kFP4_E2M1[16] with branchless ALU decode_e2m1() (eliminates VGPR spilling)
+//       * +1 LDS stride padding on s_q[4][257] and s_pv[4][33] (4,640 B <= 8,192 B, zero bank conflicts)
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform AttnConsts {
+    uint  seq_len;      // Legacy: seq_len; v12.0: num_selected latents
+    uint  head_dim;     // Legacy: <= 256; v12.0: 512
+    uint  num_heads;    // Legacy: e.g. 5; v12.0: 64
+    uint  num_kv_heads; // Legacy: e.g. 5; v12.0: 1 | (inv_rope<<16) | (use_sel_idx<<17) | (use_sink<<18)
+    float inv_sqrt_d;   // 1.0 / sqrt(head_dim) * yarn_mscale^2
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly  buffer QBuf      { float q[];           };
+layout(std430, set = 0, binding = 1) readonly  buffer KPacked   { uint  k_fp4[];       }; // Legacy K or v12 KV (72 u32/latent)
+layout(std430, set = 0, binding = 2) readonly  buffer KScales   { uint  k_scales_u32[];}; // Legacy f16x2 or v12 selected_pos[]
+layout(std430, set = 0, binding = 3) readonly  buffer VPacked   { uint  v_fp4[];       }; // Legacy V or v12 attn_sink[64] (float bits)
+layout(std430, set = 0, binding = 4) readonly  buffer VScales   { uint  v_scales_u32[];}; // Legacy f16x2 or v12 cos_sin_32[32] (vec2 bits)
+layout(std430, set = 0, binding = 5) writeonly buffer OutBuf    { float out_v[];       };
+
+// Branchless ALU E2M1 decode (eliminates runtime-indexed 16-entry LUT VGPR spilling on RDNA 2)
+float decode_e2m1(uint nib) {
+    uint s = (nib >> 3u) & 1u;
+    uint e = (nib >> 1u) & 3u;
+    uint m = nib & 1u;
+    uint shift = max(e, 1u) - 1u;
+    float scale = float(1u << shift);
+    float mant = (e == 0u) ? (float(m) * 0.5f) : fma(float(m), 0.5f, 1.0f);
+    float val = mant * scale;
+    return (s != 0u) ? -val : val;
+}
+
+// 4 * 257 * 4 + 4 * 33 * 4 = 4,640 B <= 8,192 B (+1 padded to eliminate 32-bank conflicts)
+shared float s_q[4][257];
+shared float s_pv[4][33];
+
+float decode_f16_u32(uint word, uint idx) {
+    vec2 p = unpackHalf2x16(word);
+    return ((idx & 1u) == 0u) ? p.x : p.y;
+}
+
+float decode_e4m3(uint b) {
+    uint s = (b >> 7u) & 1u;
+    uint e = (b >> 3u) & 0xFu;
+    uint m = b & 0x7u;
+    if (e == 15u && m == 7u) return 0.0f;
+    if (e == 0u && m == 0u) return (s != 0u) ? -0.0f : 0.0f;
+    float v = (e == 0u) ? (float(m) * exp2(-9.0f)) : ((1.0f + float(m) * 0.125f) * exp2(float(e) - 7.0f));
+    return (s != 0u) ? -v : v;
+}
+
+void run_csa2_512d_v12(uint lane, uint head) {
+    bool valid_head = (head < pc.num_heads);
+    uint flags      = pc.num_kv_heads >> 16u;
+    bool inv_rope   = (flags & 1u) != 0u;
+    bool use_sel    = (flags & 2u) != 0u;
+    bool use_sink   = (flags & 4u) != 0u;
+
+    float q_reg[16];
+    float acc_o[16];
+    uint q_base = head * 512u + lane * 16u;
+    for (uint i = 0u; i < 16u; ++i) {
+        q_reg[i] = valid_head ? q[q_base + i] : 0.0f;
+        acc_o[i] = 0.0f;
+    }
+
+    float m_max   = (valid_head && use_sink) ? uintBitsToFloat(v_fp4[head]) : -1e30f;
+    float sum_exp = (valid_head && use_sink) ? 1.0f : 0.0f;
+
+    for (uint s = 0u; s < pc.seq_len; ++s) {
+        uint slot    = use_sel ? k_scales_u32[s] : s;
+        uint kv_base = slot * 72u; // 288 B/latent: 64 u32 FP4 + 8 u32 E4M3-16 scales
+        uint w0      = k_fp4[kv_base + lane * 2u];
+        uint w1      = k_fp4[kv_base + lane * 2u + 1u];
+        uint sc_word = k_fp4[kv_base + 64u + (lane >> 2u)];
+        float sc     = decode_e4m3((sc_word >> ((lane & 3u) * 8u)) & 0xFFu);
+
+        float kv_reg[16];
+        float partial_qk = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) {
+            float v0 = decode_e2m1((w0 >> (i * 4u)) & 0xFu) * sc;
+            float v1 = decode_e2m1((w1 >> (i * 4u)) & 0xFu) * sc;
+            kv_reg[i]      = v0;
+            kv_reg[i + 8u] = v1;
+            partial_qk     = fma(q_reg[i],      v0, partial_qk);
+            partial_qk     = fma(q_reg[i + 8u], v1, partial_qk);
+        }
+
+        float score = subgroupAdd(partial_qk) * pc.inv_sqrt_d;
+        float m_new = max(m_max, score);
+        float alpha = exp(m_max - m_new);
+        float p_cur = exp(score - m_new);
+        sum_exp     = sum_exp * alpha + p_cur;
+        m_max       = m_new;
+
+        for (uint i = 0u; i < 16u; ++i) {
+            acc_o[i] = fma(p_cur, kv_reg[i], acc_o[i] * alpha);
+        }
+    }
+
+    if (!valid_head) return;
+
+    float inv_sum = (sum_exp > 1e-12f) ? (1.0f / sum_exp) : 0.0f;
+    for (uint i = 0u; i < 16u; ++i) acc_o[i] *= inv_sum;
+
+    // Exact INVERSE RoPE on last 64 dims [448..511] (lanes 28..31)
+    if (inv_rope && lane >= 28u) {
+        uint pair_base = (lane - 28u) * 8u;
+        for (uint p = 0u; p < 8u; ++p) {
+            uint pidx = pair_base + p;
+            float c   = uintBitsToFloat(v_scales_u32[2u * pidx]);
+            float s   = uintBitsToFloat(v_scales_u32[2u * pidx + 1u]);
+            float x0  = acc_o[2u * p];
+            float x1  = acc_o[2u * p + 1u];
+            acc_o[2u * p]      =  x0 * c + x1 * s;
+            acc_o[2u * p + 1u] = -x0 * s + x1 * c;
+        }
+    }
+
+    for (uint i = 0u; i < 16u; ++i) {
+        out_v[q_base + i] = acc_o[i];
+    }
+}
+
+void main() {
+    uint wy   = gl_LocalInvocationID.y;
+    uint head = gl_WorkGroupID.x * 4u + wy;
+    uint lane = gl_LocalInvocationID.x;
+
+    if (pc.head_dim == 512u && (pc.num_kv_heads & 0xFFFFu) == 1u) {
+        run_csa2_512d_v12(lane, head);
+        return;
+    }
+
+    bool valid_head = (head < pc.num_heads);
+    uint d              = min(pc.head_dim, 256u);
+    uint d_stride       = d >> 3u;
+    uint elems_per_lane = d >> 5u;
+    uint q_off          = head * d;
+    uint nkv            = pc.num_kv_heads & 0xFFFFu;
+    uint kv_head        = (nkv > 0u && pc.num_heads > 0u) ? ((head * nkv) / pc.num_heads) : 0u;
+    uint kv_scale_base  = kv_head * pc.seq_len;
+
+    for (uint i = lane; i < d; i += 32u) s_q[wy][i] = valid_head ? q[q_off + i] : 0.0f;
+    memoryBarrierShared();
+    barrier();
+
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+    float acc_v[8] = float[8](0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+
+    for (uint t_base = 0u; t_base < pc.seq_len; t_base += 32u) {
+        uint t = t_base + lane;
+        float score = -1e30f;
+        float vs = 0.0f;
+        if (valid_head && t < pc.seq_len) {
+            uint idx = kv_scale_base + t;
+            float ks = decode_f16_u32(k_scales_u32[idx >> 1u], idx);
+            vs       = decode_f16_u32(v_scales_u32[idx >> 1u], idx);
+            uint kbase = idx * d_stride;
+            float dot = 0.0f;
+            for (uint w = 0u; w < d_stride; ++w) {
+                uint word = k_fp4[kbase + w];
+                uint k0 = w * 8u;
+                dot = fma(s_q[wy][k0 + 0u], decode_e2m1((word >>  0u) & 0xFu), dot);
+                dot = fma(s_q[wy][k0 + 1u], decode_e2m1((word >>  4u) & 0xFu), dot);
+                dot = fma(s_q[wy][k0 + 2u], decode_e2m1((word >>  8u) & 0xFu), dot);
+                dot = fma(s_q[wy][k0 + 3u], decode_e2m1((word >> 12u) & 0xFu), dot);
+                dot = fma(s_q[wy][k0 + 4u], decode_e2m1((word >> 16u) & 0xFu), dot);
+                dot = fma(s_q[wy][k0 + 5u], decode_e2m1((word >> 20u) & 0xFu), dot);
+                dot = fma(s_q[wy][k0 + 6u], decode_e2m1((word >> 24u) & 0xFu), dot);
+                dot = fma(s_q[wy][k0 + 7u], decode_e2m1((word >> 28u) & 0xFu), dot);
+            }
+            score = dot * ks * pc.inv_sqrt_d;
+        }
+
+        float m_tile = subgroupMax(score);
+        float m_new  = max(m_run, m_tile);
+        float alpha  = exp(m_run - m_new);
+        float p      = (valid_head && t < pc.seq_len) ? exp(score - m_new) : 0.0f;
+        l_run = l_run * alpha + subgroupAdd(p);
+        m_run = m_new;
+
+        s_pv[wy][lane] = p * vs;
+        memoryBarrierShared();
+        barrier();
+
+        if (valid_head) {
+            for (uint e = 0u; e < elems_per_lane; ++e) acc_v[e] *= alpha;
+            uint t_end = min(32u, pc.seq_len - t_base);
+            for (uint dt = 0u; dt < t_end; ++dt) {
+                float pv = s_pv[wy][dt];
+                uint vbase = (kv_scale_base + t_base + dt) * d_stride;
+                for (uint e = 0u; e < elems_per_lane; ++e) {
+                    uint dim_idx = e * 32u + lane;
+                    uint word = v_fp4[vbase + (dim_idx >> 3u)];
+                    uint nib  = (word >> ((dim_idx & 7u) * 4u)) & 0xFu;
+                    acc_v[e] = fma(pv, decode_e2m1(nib), acc_v[e]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (valid_head) {
+        float inv_l = (l_run > 1e-12f) ? (1.0f / l_run) : 0.0f;
+        for (uint e = 0u; e < elems_per_lane; ++e) {
+            out_v[q_off + e * 32u + lane] = acc_v[e] * inv_l;
+        }
+    }
+}

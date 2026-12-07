@@ -1,0 +1,113 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Spectral-Stream-CPP v16.1: RDNA 2 Wave32 4-Stream mHC Sinkhorn-Knopp Mixing Kernel
+// Target: AMD Radeon RX 6600 (gfx1032, RDNA 2 Wave32, 4 Waves/WG = 128 threads/WG)
+// Projects the 4x4 residual mixing matrix H_res onto the Birkhoff polytope (doubly stochastic)
+// using 10 iterations of Sinkhorn-Knopp row/column L1 normalization, then either:
+//   - mode 0 (pre-sublayer):  x_pre[d] = sum_{s=0..3} H_pre[s] * X[s, d]
+//   - mode 1 (post-sublayer): X_next[s, d] = sum_{j=0..3} H_res[s, j] * X[j, d] + H_post[s] * y[d]
+//   - mode 2 (fused both):    computes x_pre and updates X_next in one pass
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform MhcSinkhornPushConsts {
+    uint  hidden_dim;     // D (e.g. 5120)
+    uint  sinkhorn_iters; // Default 10 iterations for Birkhoff polytope projection
+    uint  mode;           // 0 = pre-mix, 1 = post-mix residual update, 2 = fused
+    uint  flags;          // bit0: h_params[0..15] are raw logits (apply exp + Sinkhorn)
+    float eps;            // Numerical stabilizer (e.g. 1e-8)
+    uint  pad0;
+    uint  pad1;
+    uint  pad2;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer XStreamsInBuf  { float x_streams_in[];  }; // [4, D]
+layout(set = 0, binding = 1, std430) readonly  buffer HParamsBuf     { float h_params[];      }; // [0..15]=H_res, [16..19]=H_pre, [20..23]=H_post
+layout(set = 0, binding = 2, std430) readonly  buffer SublayerYBuf   { float sublayer_y[];    }; // [D]
+layout(set = 0, binding = 3, std430) writeonly buffer XStreamsOutBuf { float x_streams_out[]; }; // [4, D]
+layout(set = 0, binding = 4, std430) writeonly buffer XPreOutBuf     { float x_pre_out[];     }; // [D]
+
+// Bank-free LDS for projected 4x4 doubly stochastic H_res + H_pre + H_post (104 B)
+shared float s_H_res[16];
+shared float s_H_pre[4];
+shared float s_H_post[4];
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint wy   = gl_LocalInvocationID.y;
+    const uint tid  = wy * 32u + lane;
+    const uint gid  = gl_WorkGroupID.x * 128u + tid;
+
+    // Thread 0 executes exact 4x4 Sinkhorn-Knopp (10 iterations -> doubly stochastic) in registers
+    if (tid == 0u) {
+        float M[16];
+        const bool from_logits = (pc.flags & 1u) != 0u;
+        const uint iters = (pc.sinkhorn_iters > 0u) ? pc.sinkhorn_iters : 10u;
+
+        if (from_logits) {
+            float max_v = h_params[0];
+            for (uint i = 1u; i < 16u; ++i) max_v = max(max_v, h_params[i]);
+            for (uint i = 0u; i < 16u; ++i) M[i] = exp(clamp(h_params[i] - max_v, -40.0f, 0.0f));
+        } else {
+            for (uint i = 0u; i < 16u; ++i) M[i] = max(h_params[i], pc.eps);
+        }
+
+        // Alternating row & column L1 normalization onto Birkhoff polytope
+        for (uint it = 0u; it < iters; ++it) {
+            // Row normalization
+            for (uint r = 0u; r < 4u; ++r) {
+                float rsum = M[r * 4u + 0u] + M[r * 4u + 1u] + M[r * 4u + 2u] + M[r * 4u + 3u];
+                float inv_r = 1.0f / max(rsum, pc.eps);
+                M[r * 4u + 0u] *= inv_r;
+                M[r * 4u + 1u] *= inv_r;
+                M[r * 4u + 2u] *= inv_r;
+                M[r * 4u + 3u] *= inv_r;
+            }
+            // Column normalization
+            for (uint c = 0u; c < 4u; ++c) {
+                float csum = M[0u * 4u + c] + M[1u * 4u + c] + M[2u * 4u + c] + M[3u * 4u + c];
+                float inv_c = 1.0f / max(csum, pc.eps);
+                M[0u * 4u + c] *= inv_c;
+                M[1u * 4u + c] *= inv_c;
+                M[2u * 4u + c] *= inv_c;
+                M[3u * 4u + c] *= inv_c;
+            }
+        }
+
+        for (uint i = 0u; i < 16u; ++i) s_H_res[i] = M[i];
+        for (uint s = 0u; s < 4u; ++s) {
+            s_H_pre[s]  = h_params[16u + s];
+            s_H_post[s] = h_params[20u + s];
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    if (gid >= pc.hidden_dim) return;
+
+    const uint D = pc.hidden_dim;
+    const float x0 = x_streams_in[0u * D + gid];
+    const float x1 = x_streams_in[1u * D + gid];
+    const float x2 = x_streams_in[2u * D + gid];
+    const float x3 = x_streams_in[3u * D + gid];
+
+    if (pc.mode == 0u || pc.mode == 2u) {
+        float x_in_val = fma(s_H_pre[0], x0,
+                         fma(s_H_pre[1], x1,
+                         fma(s_H_pre[2], x2, s_H_pre[3] * x3)));
+        x_pre_out[gid] = x_in_val;
+    }
+
+    if (pc.mode == 1u || pc.mode == 2u) {
+        const float yv = sublayer_y[gid];
+        for (uint s = 0u; s < 4u; ++s) {
+            const uint base = s * 4u;
+            float mixed = fma(s_H_res[base + 0u], x0,
+                          fma(s_H_res[base + 1u], x1,
+                          fma(s_H_res[base + 2u], x2,
+                          fma(s_H_res[base + 3u], x3, s_H_post[s] * yv))));
+            x_streams_out[s * D + gid] = mixed;
+        }
+    }
+}

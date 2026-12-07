@@ -1,0 +1,71 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Spectral-Stream-CPP v16.1: RDNA 2 Wave32 Fused RMSNorm (+ Optional Residual Add) Kernel
+// Target: AMD Radeon RX 6600 (gfx1032, RDNA 2 Wave32, 4 Waves/WG = 128 threads/WG)
+// Each workgroup normalizes 1 token row (gl_WorkGroupID.x) of length hidden_dim:
+//   - Optional fused residual add: x = x_in + residual (when flags bit0 is set)
+//   - Optional residual writeback: residual = x        (when flags bit1 is set)
+//   - y_out[i] = x[i] * inversesqrt(mean(x^2) + eps) * gamma[i]
+// LDS: s_wave_sq[5] = 20 B (+1 padded, bank-conflict-free, 100% CU occupancy!)
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform RmsNormFusedPushConsts {
+    uint  hidden_dim; // D (e.g. 5120)
+    uint  num_rows;   // Batch / sequence rows (1 for decode)
+    uint  flags;      // bit0: add residual; bit1: write updated residual back
+    uint  pad0;
+    float eps;        // RMSNorm epsilon (e.g. 1e-6f)
+    uint  pad1;
+    uint  pad2;
+    uint  pad3;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer InXBuf      { float x_in[];     }; // [num_rows, D]
+layout(set = 0, binding = 1, std430) buffer           ResidualBuf { float residual[]; }; // [num_rows, D]
+layout(set = 0, binding = 2, std430) readonly  buffer GammaBuf    { float gamma[];    }; // [D]
+layout(set = 0, binding = 3, std430) writeonly buffer OutYBuf     { float y_out[];    }; // [num_rows, D]
+
+shared float s_wave_sq[5]; // 20 B (+1 padded for zero bank conflicts)
+
+void main() {
+    const uint lane    = gl_LocalInvocationID.x; // 0..31
+    const uint wy      = gl_LocalInvocationID.y; // 0..3
+    const uint tid     = wy * 32u + lane;        // 0..127
+    const uint row     = gl_WorkGroupID.x;
+    if (row >= pc.num_rows) return;
+
+    const uint D       = pc.hidden_dim;
+    const uint base    = row * D;
+    const bool add_res = (pc.flags & 1u) != 0u;
+    const bool wb_res  = (pc.flags & 2u) != 0u;
+
+    // Pass 1: Sum of squares across 128 threads (4 Wave32s)
+    float local_sq = 0.0f;
+    for (uint i = tid; i < D; i += 128u) {
+        float v = x_in[base + i];
+        if (add_res) {
+            v += residual[base + i];
+            if (wb_res) residual[base + i] = v;
+        }
+        local_sq = fma(v, v, local_sq);
+    }
+
+    const float wave_sq = subgroupAdd(local_sq);
+    if (lane == 0u) {
+        s_wave_sq[wy] = wave_sq;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    const float total_sq = s_wave_sq[0] + s_wave_sq[1] + s_wave_sq[2] + s_wave_sq[3];
+    const float inv_rms  = inversesqrt(total_sq / float(max(D, 1u)) + pc.eps);
+
+    // Pass 2: Normalize and scale by gamma[i]
+    for (uint i = tid; i < D; i += 128u) {
+        float v = (add_res && wb_res) ? residual[base + i]
+                : (add_res ? (x_in[base + i] + residual[base + i]) : x_in[base + i]);
+        y_out[base + i] = v * inv_rms * gamma[i];
+    }
+}

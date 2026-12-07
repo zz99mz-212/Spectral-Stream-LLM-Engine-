@@ -1,0 +1,73 @@
+#version 460
+// Spectral-Stream-CPP v6.0 HPC: RDNA 2 Wave32 Tied Factorized ROBE/Rank-256 LM-Head Shader
+// Audited RDNA 2 Optimizations:
+//   - `#extension GL_EXT_shader_16bit_storage : enable` for valid FP16 scale SSBO reads
+//   - 128-bit coalesced `uvec4` loads (1 `uvec4` = 64 2-bit weights = 1 scale group!)
+//   - **8 vocab rows per Wave32** (4 lanes/row -> **100% Wave32 lane utilization**, zero idle lanes!)
+//   - 2-step `subgroupShuffleXor(1u)` + `subgroupShuffleXor(2u)` reduction + padded LDS (zero bank conflicts!)
+
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform LmHeadConsts {
+    uint vocab_size;
+    uint rank; // 256 (multiple of 64, <= 512)
+} pc;
+
+// 1 uvec4 = 16 bytes = 64 2-bit weights = 1 complete scale group!
+layout(std430, set = 0, binding = 0) readonly buffer ELowQ2   { uvec4 e_q2[]; };
+layout(std430, set = 0, binding = 1) readonly buffer EScales  { float16_t e_sc[]; };
+layout(std430, set = 0, binding = 2) readonly buffer ZVec     { float z[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Logits  { float logits[]; };
+
+shared float s_z[528]; // Bounds-guarded padded LDS cache for bottleneck vector z
+
+float decode_gauss2(uint q) {
+    float sgn = ((q & 2u) != 0u) ? 1.0 : -1.0;
+    float mag = (((q ^ (q >> 1u)) & 1u) != 0u) ? 0.4527800 : 1.5104176;
+    return sgn * mag;
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x; // 0..31
+    const uint tid  = gl_LocalInvocationID.y * 32u + lane;
+    const uint r_cap = min(pc.rank, 512u);
+
+    for (uint i = tid; i < r_cap; i += 128u) s_z[i] = z[i];
+    memoryBarrierShared();
+    barrier();
+
+    // 8 vocab rows per Wave32 (4 lanes/row) -> 32 vocab rows per 128-thread WG!
+    const uint sub_row  = lane >> 2u; // 0..7
+    const uint sub_lane = lane & 3u;  // 0..3
+    const uint v = gl_WorkGroupID.x * 32u + gl_LocalInvocationID.y * 8u + sub_row;
+    if (v >= pc.vocab_size) return;
+
+    const uint groups = r_cap >> 6u; // 4 groups for rank=256 (exact 1:1 with 4 sub_lanes!)
+    float acc = 0.0;
+    for (uint g = sub_lane; g < groups; g += 4u) {
+        const float sc = float(e_sc[v * groups + g]);
+        const uvec4 w4 = e_q2[v * groups + g];
+        const uint words[4] = uint[4](w4.x, w4.y, w4.z, w4.w);
+        const uint k_base = g << 6u;
+
+        float p = 0.0;
+        for (uint w = 0u; w < 4u; ++w) {
+            const uint word = words[w];
+            const uint k0   = k_base + w * 16u;
+            for (uint j = 0u; j < 16u; ++j) {
+                p = fma(s_z[k0 + j], decode_gauss2((word >> (j * 2u)) & 3u), p);
+            }
+        }
+        acc = fma(p, sc, acc);
+    }
+
+    // 2-step ds_swizzle_b32 reduction across the 4 lanes owning vocab row `v`!
+    acc += subgroupShuffleXor(acc, 1u);
+    acc += subgroupShuffleXor(acc, 2u);
+    if (sub_lane == 0u) logits[v] = acc;
+}

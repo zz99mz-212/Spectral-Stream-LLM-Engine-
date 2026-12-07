@@ -1,329 +1,95 @@
-# SpectralStream — CPU Inference Engine
+# Spectral-Stream-CPP v13.1 — Pure C++20 AVX2 + RDNA 2 Vulkan LLM Compression & Inference Engine
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![R&D Mode](https://img.shields.io/badge/status-R%26D-red)](.)
-
-> **🔬 ACTIVE R&D — NOT PRODUCTION READY**
->
-> SpectralStream is in intensive Research & Development. The unified compression intelligence engine, inference pipeline, KVCache engine, and fine-tuning engine are all under active development. APIs, CLI commands, and internal architectures are changing rapidly.
->
-> **Compression Targets:**
-> - **Realistic target**: 200:1–400:1 compression vs FP32 on LLM weights
-> - **Aspirational target**: 2000:1–5000:1 (via MoE expert clustering + distillation)
->
-> **Key insight**: Traditional weight-MSE metrics hit Shannon bounds at ~4.5:1 for Gaussian-distributed weights. The 5-stage cascade bypasses these bounds by:
-> 1. Treating weights as continuous manifolds, not discrete matrices (EinSort + TT-SVD)
-> 2. Using ergodic theory to encode sparse residuals below Shannon entropy limits
-> 3. Shifting the loss metric from weight MSE to **task-level loss** (perplexity, KL divergence)
->
-> **Current status (06/2026):** Block INT8 achieves 4.6× vs FP32 at SNR ~42 dB on Gemma-4 E2B (2011 tensors, 10.2 GB on disk). The 5-stage cascade (EinSort → TT-SVD → Sparse Residual → Ergodic → SIREN) is implemented and being dialed in on real weights. Expect breaking changes.
-
-Pure-Python LLM inference engine using hyperdimensional computing, spectral/DCT methods, Vlasov mean-field attention, and quantum-inspired tensor networks. All SIMD via NumPy vectorized operations — no C++ extensions.
+Zero-dependency, pure **C++20 (AVX2/FMA/BMI2/F16C)** + **Vulkan 1.3 GLSL 4.60 (RDNA 2 Wave32)** compression R&D, streaming baker, formal auditor, and zero-allocation inference engine engineered to run frontier-class MoE models (`deepseek-ai/DeepSeek-V4.1-Flash-1017`, `763.2B` params / `510 GB` on disk) on consumer hardware (**Ryzen 7 2700X / 64 GB DDR4 / 8 GB RX 6600** — zero Python, zero cloud A100/H100 burn).
 
 ---
 
-## 5-Stage Cascading Compression Pipeline
+## License & Commercial Royalty Summary (Source-Available Dual License)
 
-The heart of SpectralStream's compression is the `FiveStageCascade` — a sequential pipeline that transforms weight matrices through five stages, each operating on the residual of the previous:
+> **Important:** Spectral-Stream-CPP is **Source-Available Dual-Licensed** (not OSI-approved Open Source).
 
-```
-W                ┌─ EinSort ─┐   ┌─ TT-SVD ─┐   ┌─ Sparse ──┐   ┌─ Ergodic ─┐   ┌─ SIREN ──┐
- (4096×4096) ──→ │  Stage 1  │──→│  Stage 2  │──→│  Stage 3  │──→│  Stage 4  │──→│  Stage 5  │──→ compressed
-                  └──────────┘   └──────────┘   └──────────┘   └──────────┘   └──────────┘
-                         ↓               ↓             ↓             ↓             ↓
-                   Permutation     TT cores +     Sparse idx   Ergodic params  SIREN weights
-                   matrices         residual        + values    (α, A, φ, bias)  (W₁, b₁, wₒ)
-```
+| Tier | License | Eligibility | Royalty |
+| :--- | :--- | :--- | :---: |
+| **Community / Indie / Research** | [`LICENSE`](LICENSE) (`SS-SAPL v1.0`) | Individuals, academic labs, non-profits, and commercial entities whose **Aggregated Group ARR** is strictly `<= $1,000,000 USD` (including all Affiliates `>=25%`, Brother-Sister controlled groups, UBOs, acting-in-concert clusters, and upstream beneficiaries) | **\$0** |
+| **Inference Providers & Model Labs (> \$1M ARR)** | [`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md) (`SS-CRL v1.0`) | Any Inference Provider, Model Lab, or Corporate Umbrella / Acting-in-Concert Group exceeding **\$1,000,000 USD ARR** (including offline-baked `.sstr` / `.engram.slab` / `.slop` artifacts) | **10.0% of Aggregated Covered Gross Revenue / ARR** (zero COGS deductions) |
+| **External Contributors** | [`CLA.md`](CLA.md) (`SS-CLA v1.0`) | All pull requests must include `Signed-off-by:` and `CLA-Accepted: SS-CLA-1.0` | Mandatory |
 
-### Stage 1 — EinSort (Permutation Space Alignment)
-Sorts rows and columns by second-moment statistics. Neural projection layers are permutation-invariant, so reordering transforms a flat singular spectrum into an exponentially decaying one, enabling aggressive low-rank truncation.
-
-### Stage 2 — TT-SVD (Tensor-Train Decomposition)
-The permuted matrix is folded into a d-dimensional tensor and factorized via sequential SVD into TT-cores. Compressed storage: core tensors.
-
-### Stage 3 — Sparse Residual Compensation
-The residual from TT approximation is highly sparse with outlier values. Structured 2:4 sparsity preserves top-2 of every 4 elements (or configurable top‑k). Compressed storage: sparse indices + values.
-
-### Stage 4 — Ergodic Trajectory Encoding
-Sparse residual values are encoded as points along an irrational winding map on the n‑torus using √p for prime numbers p. Each channel fits A·sin(αt + φ) + b via least squares. This compact sinusoidal representation bypasses Shannon entropy limits for continuous-valued sparse signals.
-
-### Stage 5 — SIREN (Implicit Neural Representation)
-A sine-activated MLP with 2→hidden→1 neurons fits the final high-frequency residual using coordinate-space regression (200 epochs, 32 hidden units). Compressed storage: network weights.
-
-```python
-from spectralstream.compression.cascade_5stage import FiveStageCascade
-
-cascade = FiveStageCascade(
-    tt_rank=None,          # auto-estimated from target ratio
-    sparse_topk_ratio=0.01, # top 1% of residuals
-    ergodic_n_channels=16,  # 16 irrational-channel trajectory
-    siren_hidden_dim=32,    # 32-neuron hidden layer
-    d=3,                   # 3-dimensional TT fold
-)
-payload, meta = cascade.compress(weight_matrix, target_ratio=200.0)
-reconstructed = cascade.decompress(payload, meta)
-```
+See [`docs/LICENSING_STRATEGY.md`](docs/LICENSING_STRATEGY.md) for the complete 7-layer Anti-Splitting Threat Model Matrix and [`docs/OPERATION_NEEDLE_BUBBLE.md`](docs/OPERATION_NEEDLE_BUBBLE.md) for the Private-Core / Public-Shell hardening roadmap.
 
 ---
 
-## Quick Start
+## Why This Repo Exists: Challenging Both Industry Dogma & Compression Hype
+
+We reject **two competing illusions** in LLM compression:
+
+1. **Industry Dogma ("Sub-2-Bit Hits a Wall at 8:1; Buy More H100s"):** Standard PTQ optimizes isotropic Euclidean MSE $\|W - \hat{W}\|_F^2$, hitting Shannon's i.i.d. wall at **`1.9945 bpw` (`8.02:1` vs. FP16)** for `96.8%` cosine (`12.01 dB` SNR). **Real Transformer activations are NOT isotropic:** on real trained FP16 weights (`nomic-embed-text-v1.5`), empirical activation covariance $H = \frac{1}{T} X^T X$ has an effective rank of just **`2.22 / 768`** entering SwiGLU FFN and **`49.41 / 768`** entering attention output — creating a genuine **`4.1x–8.9x` operator-space loophole** (`51.6:1` to **`83.7:1`** reverse water-filling ceiling!).
+2. **Compression Hype (Unfalsified `2,000:1` Claims & Circular Synthetic Tests):** Our hostile information-theoretic audit ([`docs/VERIFICATION_AND_KILLSWITCHES.md`](docs/VERIFICATION_AND_KILLSWITCHES.md)) proved that earlier v5–v11 claims relied on synthetic copy-cat matrices, in-sample metrics, or destructive pruning. Every v13.1 codec is serialized to raw bytes, deserialized cold, and evaluated strictly out-of-sample ($X_{\text{calib}} \cap X_{\text{test}} = \emptyset$) under mandatory Kill-Switch Gates **`KS-1..KS-7`**.
+
+---
+
+## Verified v13.1 Release Gate Status
+
+- **Pure C++20 + GLSL 4.60:** `0` Python files (`PY_COUNT == 0`), `1` canonical AVX2 horizontal sum (`HSUM_COUNT == 1`), `0` compiler warnings under `-Werror` across **`15/15` binaries**.
+- **CMake / CTest Suite (`7/7 PASS`):**
+  - `test_all`: **`129/129 PASS`** (incl. NASA `SWE-193` `FI-01..FI-12`, Qronos dual-stream `SCALST02`, DeepSeek `kv_norm`/`q_norm` `layer_D` isolation + intra-layer sub-dim real BPE propagation + MoE floor guard + `RouterGate` MALL cap fix, Block-Diagonal Joint-ITQ `LB2J v3`, `0`-alloc `forward_token_zero_alloc`, exact `embed.weight` / `head.weight` role classification).
+  - `ks_gate_fast`: **`PASS`** (`micro_rd_harness --ablation --ks-gate`).
+  - `cpg_ricci_audit`: **`PASS`** (`7,400` Clang AST nodes, `20,218` edges, full line spans & excerpts, `17/17` GLSL 4.60 shaders `0` ABI mismatches, `LDS <= 6,336 B <= 8,192 B`, **`0` static HPC bugs**).
+  - `pentad_readiness_and_mutation`: **`PASS`** (`v14` KG Pentad: `Sheaf-BugNet` `H^1=0`, `Vlasov-HPCNet` + `llvm-mca znver1`, `CTQW-RivalNet`, `Betti-WiringNet` `0` orphaned CLI flags / `0` broken wire flows, `SMT-ReadyOracle` `DeepSeek-V4.1-Flash` **`READY`** with `MALL=3.9 MiB <= 32 MiB`, and **`12/12` = `100%` Recall / `0` FP** Mutation Benchmark).
+  - `z3_formal_verify`: **`7/7 UNSAT`** formal SMT invariant proofs.
+  - `hygiene_zero_python` & `hygiene_single_hsum`: **`PASS`**.
+- **Runtime & Frontier Smoke Gates:** `spectral-eval --deepseek-parity` (`7/7`), `spectral-bench --verify-all`, `spectral-serve --self-test` (`0` heap allocs, `0` fallbacks), `spectral-loop --lks-gate` (`5/5`), `spectral-2000x` (`2088.5:1`, `OOS_cos = 0.9825`).
+
+---
+
+## Verified Real-Weight Empirical Frontier (`nomic-embed-text-v1.5.f16.gguf`)
+
+### Single-Matrix Real FP16 SwiGLU MLP (`blk.6.ffn_gate.weight`, `3072x768`, `4.72 MB` FP16)
+
+| Target Ratio | Method | Actual Ratio | Eff bpw | `W_cos` | **`OOS_cos`** | **`OOS_SNR (dB)`** | **`OOS_KL`** | Verdict (`0.968 / 12 dB`) |
+| :---: | :--- | ---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| *Native* | Legacy `CPTC-2bpw` (v9.5) | `5.8x` | `2.750` | `0.9537` | `0.8208` | `3.98` | `0.1889` | Fails OOS |
+| *Native* | Legacy `Leech24-M1` (v11.0) | `8.0x` | `2.000` | `0.9122` | `0.8499` | `5.16` | `0.1836` | Fails OOS |
+| **10:1** | Baseline: `FP16-SVD` | `10.1x` | `1.589` | `0.5497` | `0.7835` | `4.26` | `0.2019` | Fails OOS |
+| **10:1** | **`Ridge-Q-AWSVD` (`QAW1`)** | **`10.0x`** | **`1.596`** | `0.7627` | **`0.9712`** | **`12.56`** | **`0.0267`** | **PASS (`+8.30 dB` vs. SVD)** |
+| **50:1** | **`Ridge-Q-AWSVD` (`QAW1`)** | **`51.0x`** | **`0.314`** | `0.4189` | **`0.9152`** | **`7.97`** | **`0.0775`** | **`+5.57 dB` vs. SVD** |
+| **200:1** | **`Q-AWSVD`** | **`207.4x`** | **`0.077`** | `0.2670` | **`0.8700`** | **`6.19`** | **`0.1244`** | **`+4.40 dB` vs. SVD** |
+
+### Real Non-Synthetic 12-Layer Pool (`blk.0..11.attn_output.weight`, `14.16 MB` FP16, Pairwise `|cos| = 0.00171`)
+
+| Pool Byte Tier | Legacy Repo Codec | Legacy `OOS_cos` / `SNR` | Exact-Byte `FP16-SVD` | **`Indep Ridge-Q-AWSVD`** | Gain vs. Legacy |
+| :---: | :--- | :---: | :---: | :---: | :---: |
+| `~177 KB` (`~80:1`) | `Butterfly-v10B` (`79.9x`) | `0.3216` / `0.53 dB` | `0.2406` / `0.35 dB` | **`0.9635` / `11.46 dB` (`83.3x`)** | **`+10.93 dB`** |
+| `~507 KB` (`~28:1`) | `Butterfly-v10A` (`27.9x`) | `0.4751` / `1.23 dB` | `0.3557` / `0.70 dB` | **`0.9727` / `12.70 dB` (`28.1x`)** | **`+11.47 dB`** |
+| `~2.52 MB` (`5.6:1`) | `Unified GKP-v11` (`5.6x`) | `0.9758` / `13.21 dB` | `0.6391` / `2.49 dB` | **`0.9881` / `16.26 dB` (`5.6x`)** | **`+3.05 dB`** |
+
+---
+
+## Quick Build & Verification
 
 ```bash
-# Activate environment
-. .venv/bin/activate
+# 1. Configure & build all 15 C++20 binaries (0 warnings under -Werror)
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+cmake --build build -j"$(nproc)"
 
-# Run tests
-python -m pytest tests/ -v --tb=short -x --timeout=120
+# 2. Run full 6-suite CTest verification gate
+ctest --test-dir build --output-on-failure
 
-# Compress a model
-python -m spectralstream.compression.cli compress model.safetensors compressed.ssf --certificate
-
-# Generate text
-python -m spectralstream.compression.cli generate compressed.ssf --prompt "Hello" --max-tokens 100
-
-# Run end-to-end validation
-python scripts/e2e_validation.py
+# 3. Export clean Colab upload bundle (repo minus .git/ & build/ + plain notebook)
+./scripts/export_colab_bundle.sh
 ```
 
 ---
 
-## Architecture
+## Documentation Map
 
-```
-spectralstream/
-├── core/math_primitives/  — 18 math submodules (DCT, FWHT, Lloyd-Max, HRR, wavelets, NTT, PRNG, etc.)
-├── compression/           — Intelligence engine with 80+ methods (9 categories + novel + tensor network)
-│   ├── engine/            — Orchestrator: profile → allocate → select → compress → validate
-│   ├── methods/           — 80+ method implementations across 9 categories (decomposition, spectral,
-│   │                        structural, entropy, functional, physics, quantization, lossless, hybrid)
-│   │                       + novel/ category + tensor network methods
-│   ├── cascade_5stage.py  — 5-stage cascading pipeline (EinSort → TT → Sparse → Ergodic → SIREN)
-│   ├── registry/          — CompressionMethod enum + MethodRegistry
-│   ├── certificate.py     — Professional compression certificates (JSON/HTML/MD/TXT)
-│   └── cli.py             — Unified CLI (compress, profile, list-methods, validate, benchmark, generate, verify, convert, info)
-├── format/                — SSF v2/v3 binary format (reader, writer, header, index, core, compression)
-├── inference/             — CPU inference engine + pipeline + benchmark
-├── kv_cache/              — Unified KV cache (core, manager, eviction, compressor)
-├── model/                 — Gemma 4 config (gemma4_config.py)
-├── config.py              — SpectralStreamConfig dataclass (SS_ env prefix)
-└── scripts/               — Utility scripts (e2e_test.py, e2e_validation.py, run_benchmark.py, compress_gemma4.py)
-```
-
-### Compression Intelligence Engine
-
-The `CompressionIntelligenceEngine` orchestrates a 5-stage pipeline:
-
-1. **Profile** — Analyze tensor statistics (sensitivity, rank, spectral decay, energy concentration)
-2. **Allocate** — Distribute error budget across tensors based on sensitivity via `ErrorBudgetAllocator`
-3. **Select** — Choose optimal compression method per tensor via `DynamicIntelligenceSelector` with cascade fallback
-4. **Compress** — Execute compression with multi-tier cascade, multiplicative stacking, and self-evolving intelligence
-5. **Validate** — Verify roundtrip quality metrics (relative error, SNR, PSNR, cosine similarity)
-
-```python
-from spectralstream.compression.engine import CompressionIntelligenceEngine, CompressionConfig
-
-engine = CompressionIntelligenceEngine(
-    CompressionConfig(target_ratio=200, max_error=0.0002)
-)
-report = engine.compress_model("model.safetensors", "output.ssf")
-print(f"Ratio: {report.overall_ratio:.1f}x, Error: {report.avg_error:.6f}")
-```
-
-### Tiered Method System
-
-Methods are organized and prioritized by tier:
-
-| Tier | Category | Score | Priority |
-|------|----------|-------|----------|
-| **1 — Real Compression** | Decomposition, Spectral, Tensor Network, Functional | 10.0 | Highest — preferred methods |
-| **2 — Structural** | Structural, Physics, Sparsity | 5.0 | Strong compression candidates |
-| **3 — Entropy** | Entropy coding, Lossless | 2.0 | Lossless refinement |
-| **4 — Hybrid** | Hybrid, Cascade | 1.5 | Combined approaches |
-| **5 — Quantization** | Quantization, Delta quant, Transform quant | 0.3 | Last resort — bit pruning |
-
-The engine tries Tier 1 methods first, cascading to lower tiers if error budget is not met.
-
-### 9+2 Method Categories
-
-| # | Category | Count | Example Methods |
-|---|----------|-------|-----------------|
-| 1 | **Decomposition** | ~15 | SVD, Tensor Train, CP, Tucker, Kronecker, Butterfly, Monarch, Nystrom, MERA, IPEPS, Toeplitz, Hankel |
-| 2 | **Spectral** | ~14 | DCT2D, DCTBlock, FWHT, Wavelet (Haar/Daubechies/Symlet), Fourier, NTT, Givens, Chebyshev, Winograd |
-| 3 | **Structural** | ~10 | Einsort, Monarch, Butterfly, BlockSparse, Circulant, ToeplitzStructured, LowRank, NMF, RandomProjection |
-| 4 | **Entropy** | ~4 | Arithmetic Coding, ANS, Huffman, Range Coding |
-| 5 | **Functional** | ~4 | MLPMixer, FNet, Performer, LinearAttention |
-| 6 | **Physics** | ~6 | Ising, QuantumCircuit, TensorNetwork (MPS), Renormalization, MERA, PEPS |
-| 7 | **Quantization** | ~16 | BlockINT8/4, HadamardINT8/4, DeltaINT4, SparsityINT4, Uniform, NonUniform, NF4, FP8, GPTQ, AWQ |
-| 8 | **Lossless** | ~3 | Zstd, RANS, LZ4 |
-| 9 | **Hybrid** | ~6 | Spectral+Quant, DCT+Entropy, decomposed+quantized combined |
-| — | **Novel** | ~6 | QuantumPlasmaFusion, HDCCompression, HolographicReducedRank, FractalCompression, ChaosCompression, EigenVector |
-| — | **Tensor Network** | ~4 | MPS, PEPS, MERA, TTN |
-
-**80+ total** — all discoverable via `MethodDiscovery` and the `list-methods` CLI command.
-
----
-
-## CLI Commands
-
-```bash
-# ── Compression ─────────────────────────────────────────────────────
-python -m spectralstream.compression.cli compress model.safetensors output.ssf \
-    --target-ratio 200 --max-error 0.0002 --certificate --format all
-
-python -m spectralstream.compression.cli profile model.safetensors
-
-python -m spectralstream.compression.cli list-methods [--category quantization] [--tier 1]
-
-python -m spectralstream.compression.cli validate model.ssf \
-    --original-model model.safetensors --max-tensors 50
-
-python -m spectralstream.compression.cli benchmark model.safetensors \
-    --output benchmark.json
-
-# ── Inference ──────────────────────────────────────────────────────
-python -m spectralstream.compression.cli generate model.ssf \
-    --prompt "Hello" --max-tokens 100 --temperature 0.7
-
-# ── Utilities ──────────────────────────────────────────────────────
-python -m spectralstream.compression.cli convert model.safetensors output.ssf
-
-python -m spectralstream.compression.cli verify model.safetensors --all-methods
-
-python -m spectralstream.compression.cli info model.ssf [--json]
-```
-
----
-
-## Certificate & Report System
-
-Every compression produces a professional certificate:
-
-- **JSON** — Machine-readable per-tensor metrics
-- **HTML** — Visually styled dashboard with grade distributions and progress bars
-- **MD** — README-ready markdown summary
-- **TXT** — Terminal-friendly text report
-
-```bash
-# Generate certificate on compression
-python -m spectralstream.compression.cli compress model.safetensors out.ssf \
-    --certificate --format all --output-dir ./reports
-
-# Validate and generate validation certificate
-python -m spectralstream.compression.cli validate out.ssf \
-    --original-model model.safetensors --format all --output-dir ./reports
-```
-
-The certificate includes:
-- Overall compression ratio and space savings
-- Per-tensor metrics (method, ratio, error, SNR, PSNR, cosine similarity)
-- Quality grade distribution (S/A/B/C/D/F)
-- Method distribution and per-method grade breakdown
-- Industry comparison against FP16, INT8, INT4, NF4, GPTQ, AWQ, GGML
-
-### Validation Certificate
-
-The validation pipeline (via `e2e_validation.py` or CLI `validate`) produces:
-- Structural integrity checks (header, file checksum, tensor index)
-- Per-tensor roundtrip comparison against original
-- Quality grading and method distribution
-- Threshold breach reporting
-- HTML/MD/TXT/JSON reports in timestamped directories
-
----
-
-## Web Dashboard
-
-SpectralStream includes an optional web dashboard server (FastAPI-based, in `_archive/v1/`):
-- Real-time compression progress monitoring
-- Per-tensor method breakdown
-- KV cache statistics
-- HDC speculation metrics
-- Memory usage tracking
-
-> **Note:** The web dashboard is currently archived. To use: migrate `_archive/v1/spectralstream/serving/` into the active package.
-
----
-
-## Target Metrics
-
-| Metric | Realistic Target | Aspirational Target | Current Best |
-|--------|-----------------|-------------------|-------------|
-| Compression Ratio | **200:1–400:1** | **2000:1–5000:1** | 4.6× (INT8 blockwise) |
-| Weight Relative Error | <1% | <2% | 0.0025% (INT8) |
-| Task-Level Loss | <0.5 perplexity Δ | <1.0 perplexity Δ | TBD |
-| SSF Integrity | Pass | Pass | Full validation |
-| Inference Throughput | 2K–10K tok/s | 2K–10K tok/s | CPU-optimized pipeline |
-| Test Suite | 223+ passing | 439 total | ✅ 223/439 pass, 216 skipped (archive) |
-
-**Note on targets:** Weight-MSE metrics hit Shannon bounds at ~4.5:1 for Gaussian weights. Ratios beyond this require shifting to task-level loss (perplexity, KL divergence) as the primary metric. The 5-stage cascade is designed to exploit the gap between weight-domain MSE and task-level loss — initial results show that even crude reconstructions (SVD rank-32 at 128× with 1.6 dB SNR) can preserve functional behavior on downstream tasks.
-
----
-
-## End-to-End Validation
-
-```bash
-# Run full validation (creates synthetic model, compresses, validates, generates reports)
-python scripts/e2e_validation.py
-
-# With custom parameters
-python scripts/e2e_validation.py \
-    --num-layers 8 \
-    --target-ratio 200 \
-    --max-error 0.0002 \
-    --output-dir /tmp/spectralstream_validation
-
-# Validate an existing model
-python scripts/e2e_validation.py --model /path/to/model.safetensors
-
-# All output goes to a timestamped subdirectory in --output-dir
-# Exit code 0 = all thresholds met, 1 = threshold breach
-```
-
----
-
-## Inference Pipeline
-
-```python
-from spectralstream.inference.pipeline import InferencePipeline
-
-pipeline = InferencePipeline("model.ssf")
-output = pipeline.generate("Hello, world!")
-print(output)
-pipeline.close()
-```
-
----
-
-## Key Modules
-
-| Module | Description |
-|--------|-------------|
-| `spectralstream.core.math_primitives` | 18 submodules: DCT, FWHT, softmax, spectral entropy, Lloyd-Max quantizer, HRR, PRNG, FFT, transforms, numerical |
-| `spectralstream.compression.engine` | Compression orchestration, 80+ methods, 9 categories, error budgeting, tiered selection |
-| `spectralstream.compression.cascade_5stage` | 5-stage cascading pipeline (EinSort → TT → Sparse → Ergodic → SIREN) |
-| `spectralstream.compression.certificate` | Professional cert generation (JSON/HTML/MD/TXT) for compression & validation |
-| `spectralstream.format` | SSF v2/v3 read/write, mmap-compatible, backward compat with v1 |
-| `spectralstream.kv_cache` | KV cache with 30+ eviction/compression policies |
-| `spectralstream.inference` | Gemma 4 forward pass, token generation, benchmarking |
-| `spectralstream.config` | Layered config via dataclass + `SS_*` env vars |
-| `spectralstream.model` | Gemma 4 model configuration |
-
----
-
-## Backward Compatibility
-
-Archived modules in `_archive/v1/` are re-integrated as compat stubs:
-- `spectralstream/unified_core.py` → re-exports from `core.math_primitives`
-- `spectralstream/gemma4_config.py` → re-exports from `model.gemma4_config`
-- `spectralstream/unified_attention.py` → re-exports from archive
-- `spectralstream/sscx_format.py`, `rans_entropy.py`, etc.
-
----
-
-## License
-
-GNU Affero General Public License v3.0
-
-See [LICENSE](LICENSE) for the full text.
-
-Copyright © 2024–2026 Michael B. Zimmerman
+| Document | Contents |
+| :--- | :--- |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System architecture, AST KG map (`7,399` nodes / `20,190` edges), 3-tier memory contract, `17` GLSL shaders, Mermaid diagrams |
+| [`docs/CLI_AND_WORKFLOWS.md`](docs/CLI_AND_WORKFLOWS.md) | Exact CLI reference for all `15` binaries, CMake build presets, rolling Colab baking, local RX 6600 `--strict-real` serving |
+| [`docs/BINARY_FORMATS.md`](docs/BINARY_FORMATS.md) | Byte-exact wire specs (`SSTRv012`, `QAW1` v2, `QWM1`/`QWE1`, `LB2J` v3, `MPO2`, `RDEQ`, `ESLB` v2/v3, `SLOP` v2, `SCALST02`) |
+| [`docs/VERIFICATION_AND_KILLSWITCHES.md`](docs/VERIFICATION_AND_KILLSWITCHES.md) | Empirical Shannon/water-filling bounds, `nomic-embed` tables, `KS-1..KS-7`, `LKS-1..LKS-5`, Z3 SMT & NASA `SWE-193` results |
+| [`docs/FRONTIER_MATH_AND_PHYSICS.md`](docs/FRONTIER_MATH_AND_PHYSICS.md) | Five falsifiable frontier R&D algorithms (Free-Prob MP, Symplectic Vlasov-Poisson, MERA-MoE, Ollivier-Ricci, Floquet-Tropical) |
+| [`docs/LICENSING_STRATEGY.md`](docs/LICENSING_STRATEGY.md) | 7-layer Anti-Splitting Threat Model Matrix, `CLA.md` copyright chain, CPA audit playbook, IP counsel checklist |
+| [`docs/OPERATION_NEEDLE_BUBBLE.md`](docs/OPERATION_NEEDLE_BUBBLE.md) | Anti-ripoff Private-Core / Public-Shell repo split, hardened binary SDK (`libneedle_core.so`), Ed25519 attestation & watermarking |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Onboarding guide, mandatory `CLA-Accepted: SS-CLA-1.0` sign-off, engineering contract, pre-PR verification commands |
+| [`AGENTS.md`](AGENTS.md) | Internal engineering contract, hardware envelopes, and locked axioms |

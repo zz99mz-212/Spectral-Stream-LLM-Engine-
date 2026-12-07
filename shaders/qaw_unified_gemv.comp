@@ -1,0 +1,552 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic                   : require
+#extension GL_KHR_shader_subgroup_arithmetic              : require
+#extension GL_KHR_shader_subgroup_shuffle                 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8   : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16  : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64  : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16: require
+#extension GL_EXT_scalar_block_layout                     : require
+
+// Spectral-Stream-CPP v12.0: Unified RDNA 2 Wave32 QAW1/QAWM/Sub-QAWM/MoBE/CALDERA GEMV
+// AMD Radeon RX 6600 (gfx1032, RDNA 2): native Wave32, 4 Waves/WG = 128 threads/WG
+// LDS budget: 18 * 33 * 4 B + 8 * 4 B = 2,408 B <= 8,192 B (bank-free [18][33], gcd(33, 32) == 1)
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform QawPushConstants {
+    uint rows;            // M
+    uint cols;            // N
+    uint rank;            // r (number of quantized singular modes)
+    uint flags;           // bit0: stage (0=Stage0 c=alpha*(V^T*x_rot), 1=Stage1 y_out=U*c)
+                          // bit1: e8_present (meta_u32[mode_desc_off + 4*rank] holds e8_lut_word_off)
+                          // bit2: gsr_rht_fused (Stage0 applies Q_R, Stage1 applies Q_L^T; seed at +1,+2)
+                          // bit3: accumulate_y_out (Stage1 adds to existing y_out[row])
+    uint v_payload_off;   // Byte offset of V packed vectors in w_u32
+    uint u_payload_off;   // Byte offset of U packed vectors in w_u32
+    uint alpha_off;       // uint32 word offset of alpha_fp16[r] in meta_u32
+    uint mode_desc_off;   // uint32 word offset of mode descriptors in meta_u32
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer InVecBuf   { float x_in[];     };
+layout(set = 0, binding = 1, std430) readonly  buffer WeightBuf  { uint  w_u32[];    };
+layout(set = 0, binding = 2, std430) readonly  buffer MetaBuf    { uint  meta_u32[]; };
+layout(set = 0, binding = 3, std430) buffer           LatentBuf  { float c_latent[]; };
+layout(set = 0, binding = 4, std430) buffer           OutVecBuf  { float y_out[];    };
+
+// Bank-free [18][33] LDS staging (2,376 B, zero 32-way RDNA 2 bank conflicts):
+//   rows 0..7   : 256-float GSR-BlockRHT-256 / x_rot / y_rot staging tile
+//   row  8      : 32-float c_latent tile in Stage 1
+//   rows 9..16  : 256-float temporary buffer for GSR permutation
+//   row  17     : spare guard row
+shared float lds_stage[18][33];
+// 256 Rademacher sign bits (8 uint words = 32 B) computed ONCE per 256-float block by lanes 0..3
+shared uint  lds_rademacher[8];
+
+const float LLOYD1[2]  = float[2](-1.0f, 1.0f);
+const float LLOYD2[4]  = float[4](-1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f);
+const float LLOYD3[8]  = float[8](
+    -2.1519f, -1.3439f, -0.7560f, -0.2451f, 0.2451f, 0.7560f, 1.3439f, 2.1519f
+);
+const float LLOYD4[16] = float[16](
+    -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
+     0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f
+);
+
+uint64_t splitmix64_mix(uint64_t st) {
+    uint64_t z = (st ^ (st >> 30u)) * 0xBF58476D1CE4E5B9UL;
+    z = (z ^ (z >> 27u)) * 0x94D049BB133111EBUL;
+    return z ^ (z >> 31u);
+}
+
+void stage_rademacher_signs_256(uint64_t seed_masked, uint blk_idx, uint tid) {
+    // Only lanes 0..3 evaluate native uint64_t SplitMix64 (4 draws = 256 sign bits = 8 uint words)
+    if (tid < 4u) {
+        uint64_t step = uint64_t(blk_idx * 4u + tid + 1u);
+        uint64_t st   = seed_masked + step * 0x9E3779B97F4A7C15UL;
+        uint64_t z    = splitmix64_mix(st);
+        lds_rademacher[tid * 2u + 0u] = uint(z);
+        lds_rademacher[tid * 2u + 1u] = uint(z >> 32u);
+    }
+}
+
+float apply_staged_rademacher_sign(float val, uint elem_idx) {
+    uint bit = (lds_rademacher[elem_idx >> 5u] >> (elem_idx & 31u)) & 1u;
+    return uintBitsToFloat(floatBitsToUint(val) ^ (bit << 31u));
+}
+
+uint gsr_perm256(uint i) {
+    uint g = i ^ (i >> 1u);
+    return bitfieldReverse(g) >> 24u;
+}
+
+// In-LDS 256-element GSR-BlockRHT-256 (forward or inverse) using 4 waves (128 threads)
+// Input/output reside in lds_stage[0..7][0..31].
+void gsr_rht256_in_lds(uint64_t seed_in, uint blk_idx, bool inverse) {
+    uint lane = gl_LocalInvocationID.x;
+    uint wave_id = gl_LocalInvocationID.y;
+    uint tid = wave_id * 32u + lane; // 0..127
+
+    uint64_t base_st     = (seed_in == 0UL) ? 0x9E3779B97F4A7C15UL : seed_in;
+    uint64_t seed_masked = base_st ^ 0xA5A5A5A55A5A5A5AUL;
+    stage_rademacher_signs_256(seed_masked, blk_idx, tid);
+
+    uint i0 = tid;
+    uint i1 = tid + 128u;
+
+    if (!inverse) {
+        memoryBarrierShared();
+        barrier();
+        lds_stage[i0 >> 5u][i0 & 31u] = apply_staged_rademacher_sign(lds_stage[i0 >> 5u][i0 & 31u], i0);
+        lds_stage[i1 >> 5u][i1 & 31u] = apply_staged_rademacher_sign(lds_stage[i1 >> 5u][i1 & 31u], i1);
+    } else {
+        uint p0 = gsr_perm256(i0);
+        uint p1 = gsr_perm256(i1);
+        lds_stage[9u + (p0 >> 5u)][p0 & 31u] = lds_stage[i0 >> 5u][i0 & 31u];
+        lds_stage[9u + (p1 >> 5u)][p1 & 31u] = lds_stage[i1 >> 5u][i1 & 31u];
+        memoryBarrierShared();
+        barrier();
+        lds_stage[i0 >> 5u][i0 & 31u] = lds_stage[9u + (i0 >> 5u)][i0 & 31u];
+        lds_stage[i1 >> 5u][i1 & 31u] = lds_stage[9u + (i1 >> 5u)][i1 & 31u];
+    }
+    memoryBarrierShared();
+    barrier();
+
+    // 8-stage FWHT of length 256:
+    // Each of the 4 waves owns 64 elements (2 per lane) for stages 0..5, then 2 cross-wave stages in LDS
+    uint w_base = wave_id * 2u; // 2 rows of 32 per wave
+    float a0 = lds_stage[w_base + 0u][lane];
+    float a1 = lds_stage[w_base + 1u][lane];
+
+    { float p0 = subgroupShuffleXor(a0,  1u); float p1 = subgroupShuffleXor(a1,  1u); bool hi = (lane &  1u) != 0u; a0 = hi ? (p0 - a0) : (a0 + p0); a1 = hi ? (p1 - a1) : (a1 + p1); }
+    { float p0 = subgroupShuffleXor(a0,  2u); float p1 = subgroupShuffleXor(a1,  2u); bool hi = (lane &  2u) != 0u; a0 = hi ? (p0 - a0) : (a0 + p0); a1 = hi ? (p1 - a1) : (a1 + p1); }
+    { float p0 = subgroupShuffleXor(a0,  4u); float p1 = subgroupShuffleXor(a1,  4u); bool hi = (lane &  4u) != 0u; a0 = hi ? (p0 - a0) : (a0 + p0); a1 = hi ? (p1 - a1) : (a1 + p1); }
+    { float p0 = subgroupShuffleXor(a0,  8u); float p1 = subgroupShuffleXor(a1,  8u); bool hi = (lane &  8u) != 0u; a0 = hi ? (p0 - a0) : (a0 + p0); a1 = hi ? (p1 - a1) : (a1 + p1); }
+    { float p0 = subgroupShuffleXor(a0, 16u); float p1 = subgroupShuffleXor(a1, 16u); bool hi = (lane & 16u) != 0u; a0 = hi ? (p0 - a0) : (a0 + p0); a1 = hi ? (p1 - a1) : (a1 + p1); }
+
+    // Stage 5 (stride 32): between a0 and a1 in the same wave
+    lds_stage[w_base + 0u][lane] = a0 + a1;
+    lds_stage[w_base + 1u][lane] = a0 - a1;
+    memoryBarrierShared();
+    barrier();
+
+    // Stage 6 (stride 64): pairs (0,2), (1,3), (4,6), (5,7) in LDS rows
+    {
+        uint r_lo = ((tid >> 5u) & 1u) + ((tid >> 6u) * 4u);
+        uint r_hi = r_lo + 2u;
+        float u = lds_stage[r_lo][lane];
+        float v = lds_stage[r_hi][lane];
+        lds_stage[r_lo][lane] = u + v;
+        lds_stage[r_hi][lane] = u - v;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    // Stage 7 (stride 128) + normalize by 1/16 = 0.0625
+    {
+        float u = lds_stage[tid >> 5u][lane];
+        float v = lds_stage[(tid >> 5u) + 4u][lane];
+        lds_stage[tid >> 5u][lane]       = (u + v) * 0.0625f;
+        lds_stage[(tid >> 5u) + 4u][lane] = (u - v) * 0.0625f;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    if (!inverse) {
+        uint p0 = gsr_perm256(i0);
+        uint p1 = gsr_perm256(i1);
+        lds_stage[9u + (i0 >> 5u)][i0 & 31u] = lds_stage[p0 >> 5u][p0 & 31u];
+        lds_stage[9u + (i1 >> 5u)][i1 & 31u] = lds_stage[p1 >> 5u][p1 & 31u];
+        memoryBarrierShared();
+        barrier();
+        lds_stage[i0 >> 5u][i0 & 31u] = lds_stage[9u + (i0 >> 5u)][i0 & 31u];
+        lds_stage[i1 >> 5u][i1 & 31u] = lds_stage[9u + (i1 >> 5u)][i1 & 31u];
+    } else {
+        lds_stage[i0 >> 5u][i0 & 31u] = apply_staged_rademacher_sign(lds_stage[i0 >> 5u][i0 & 31u], i0);
+        lds_stage[i1 >> 5u][i1 & 31u] = apply_staged_rademacher_sign(lds_stage[i1 >> 5u][i1 & 31u], i1);
+    }
+    memoryBarrierShared();
+    barrier();
+}
+
+void decode_mode_meta(uint k, out uint bits, out uint qmode, out float scale, out uint byte_off) {
+    uint rec_idx = pc.mode_desc_off + k * 2u;
+    uint w0      = meta_u32[rec_idx];
+    uint w1      = meta_u32[rec_idx + 1u];
+    bits         = (w0 & 3u) + 1u;
+    qmode        = (w0 >> 2u) & 3u;
+    scale        = unpackHalf2x16(w0 >> 16u).x;
+    byte_off     = w1;
+}
+
+// Coalesced E8 block loader: fetches code16 and its 2 uint32 words (8 x int8 coords) ONCE per 8-float block
+uvec2 load_e8_block_words(uint e8_word_off, uint blk_idx, uint byte_off) {
+    uint abs_byte = byte_off + blk_idx * 2u;
+    uint w        = w_u32[abs_byte >> 2u];
+    uint code16   = (w >> ((abs_byte & 2u) * 8u)) & 0xFFFFu;
+    uint u64_idx  = e8_word_off + code16 * 2u;
+    return uvec2(meta_u32[u64_idx], meta_u32[u64_idx + 1u]);
+}
+
+float decode_e8_coord(uint e8_word_off, uint blk_idx, uint elem_in_blk, uint byte_off) {
+    // Single-coord path used by Stage 1 scalar row lookup
+    uint abs_byte = byte_off + blk_idx * 2u;
+    uint w        = w_u32[abs_byte >> 2u];
+    uint code16   = (w >> ((abs_byte & 2u) * 8u)) & 0xFFFFu;
+    uint u64_idx  = e8_word_off + code16 * 2u + (elem_in_blk >> 2u);
+    uint packed4  = meta_u32[u64_idx];
+    int c         = bitfieldExtract(int(packed4), int((elem_in_blk & 3u) * 8u), 8);
+    return 0.5f * float(c);
+}
+
+float wave32_dot_quant_global_x(uint byte_off, uint bits, uint qmode, float scale, uint N, uint lane, uint e8_word_off) {
+    uint word_base = byte_off >> 2u;
+    float acc = 0.0f;
+
+    if (qmode == 1u) {
+        // Coalesced E8 Lattice 2b: 1 code16 load + 2 LUT word loads per 8-float block + Lloyd2 tail
+        uint n_blk = N >> 3u;
+        uint tail  = N & 7u;
+        float e8_acc = 0.0f;
+        for (uint b = lane; b < n_blk; b += 32u) {
+            uvec2 p8 = load_e8_block_words(e8_word_off, b, byte_off);
+            uint idx = b * 8u;
+            e8_acc = fma(float(bitfieldExtract(int(p8.x),  0, 8)), x_in[idx + 0u], e8_acc);
+            e8_acc = fma(float(bitfieldExtract(int(p8.x),  8, 8)), x_in[idx + 1u], e8_acc);
+            e8_acc = fma(float(bitfieldExtract(int(p8.x), 16, 8)), x_in[idx + 2u], e8_acc);
+            e8_acc = fma(float(bitfieldExtract(int(p8.x), 24, 8)), x_in[idx + 3u], e8_acc);
+            e8_acc = fma(float(bitfieldExtract(int(p8.y),  0, 8)), x_in[idx + 4u], e8_acc);
+            e8_acc = fma(float(bitfieldExtract(int(p8.y),  8, 8)), x_in[idx + 5u], e8_acc);
+            e8_acc = fma(float(bitfieldExtract(int(p8.y), 16, 8)), x_in[idx + 6u], e8_acc);
+            e8_acc = fma(float(bitfieldExtract(int(p8.y), 24, 8)), x_in[idx + 7u], e8_acc);
+        }
+        acc = 0.5f * e8_acc;
+        if (tail > 0u && lane < tail) {
+            uint tail_byte = byte_off + n_blk * 2u + (lane >> 2u);
+            uint tw = w_u32[tail_byte >> 2u];
+            uint tb = (tw >> ((tail_byte & 3u) * 8u)) & 0xFFu;
+            uint q  = (tb >> ((lane & 3u) * 2u)) & 0x3u;
+            acc = fma(LLOYD2[q], x_in[n_blk * 8u + lane], acc);
+        }
+    } else if (bits == 4u) {
+        uint n_words = (N + 7u) >> 3u;
+        for (uint w = lane; w < n_words; w += 32u) {
+            uint packed = w_u32[word_base + w];
+            uint idx    = w * 8u;
+            for (uint s = 0u; s < 8u; ++s) {
+                if (idx + s < N) {
+                    acc = fma(LLOYD4[(packed >> (s * 4u)) & 0xFu], x_in[idx + s], acc);
+                }
+            }
+        }
+    } else if (bits == 2u) {
+        uint n_words = (N + 15u) >> 4u;
+        for (uint w = lane; w < n_words; w += 32u) {
+            uint packed = w_u32[word_base + w];
+            uint idx    = w * 16u;
+            for (uint s = 0u; s < 16u; ++s) {
+                if (idx + s < N) {
+                    acc = fma(LLOYD2[(packed >> (s * 2u)) & 0x3u], x_in[idx + s], acc);
+                }
+            }
+        }
+    } else if (bits == 1u) {
+        uint n_words = (N + 31u) >> 5u;
+        for (uint w = lane; w < n_words; w += 32u) {
+            uint packed = w_u32[word_base + w];
+            uint idx    = w * 32u;
+            for (uint s = 0u; s < 32u; ++s) {
+                if (idx + s < N) {
+                    float v = ((packed >> s) & 1u) != 0u ? 1.0f : -1.0f;
+                    acc = fma(v, x_in[idx + s], acc);
+                }
+            }
+        }
+    } else {
+        uint n_words = (N + 9u) / 10u;
+        for (uint w = lane; w < n_words; w += 32u) {
+            uint packed = w_u32[word_base + w];
+            uint idx    = w * 10u;
+            for (uint s = 0u; s < 10u; ++s) {
+                if (idx + s < N) {
+                    acc = fma(LLOYD3[(packed >> (s * 3u)) & 0x7u], x_in[idx + s], acc);
+                }
+            }
+        }
+    }
+    return subgroupAdd(acc) * scale;
+}
+
+float wave32_dot_quant_lds_256(uint byte_off, uint bits, uint qmode, uint col_base, uint chunk_len, uint lane, uint e8_word_off) {
+    uint word_base = byte_off >> 2u;
+    float acc = 0.0f;
+
+    if (qmode == 1u) {
+        // Coalesced E8 Lattice 2b over 256-float LDS tile (1 code16 + 2 LUT loads per 8-float block)
+        uint blk_base = col_base >> 3u;
+        uint n_blk    = chunk_len >> 3u;
+        if (lane < n_blk) {
+            uint b = blk_base + lane;
+            uvec2 p8 = load_e8_block_words(e8_word_off, b, byte_off);
+            uint l0 = lane * 8u;
+            uint row = l0 >> 5u;
+            uint col = l0 & 31u;
+            float b_acc = 0.0f;
+            b_acc = fma(float(bitfieldExtract(int(p8.x),  0, 8)), lds_stage[row][col + 0u], b_acc);
+            b_acc = fma(float(bitfieldExtract(int(p8.x),  8, 8)), lds_stage[row][col + 1u], b_acc);
+            b_acc = fma(float(bitfieldExtract(int(p8.x), 16, 8)), lds_stage[row][col + 2u], b_acc);
+            b_acc = fma(float(bitfieldExtract(int(p8.x), 24, 8)), lds_stage[row][col + 3u], b_acc);
+            b_acc = fma(float(bitfieldExtract(int(p8.y),  0, 8)), lds_stage[row][col + 4u], b_acc);
+            b_acc = fma(float(bitfieldExtract(int(p8.y),  8, 8)), lds_stage[row][col + 5u], b_acc);
+            b_acc = fma(float(bitfieldExtract(int(p8.y), 16, 8)), lds_stage[row][col + 6u], b_acc);
+            b_acc = fma(float(bitfieldExtract(int(p8.y), 24, 8)), lds_stage[row][col + 7u], b_acc);
+            acc = 0.5f * b_acc;
+        }
+        uint tail = chunk_len & 7u;
+        if (tail > 0u && lane < tail) {
+            uint total_n_blk = pc.cols >> 3u;
+            uint tail_byte   = byte_off + total_n_blk * 2u + (lane >> 2u);
+            uint tw          = w_u32[tail_byte >> 2u];
+            uint tb          = (tw >> ((tail_byte & 3u) * 8u)) & 0xFFu;
+            uint q           = (tb >> ((lane & 3u) * 2u)) & 0x3u;
+            uint li          = (n_blk << 3u) + lane;
+            acc = fma(LLOYD2[q], lds_stage[li >> 5u][li & 31u], acc);
+        }
+    } else if (bits == 4u) {
+        uint w_start = col_base >> 3u;
+        uint n_words = (chunk_len + 7u) >> 3u;
+        if (lane < n_words) {
+            uint packed = w_u32[word_base + w_start + lane];
+            uint l0     = lane * 8u;
+            for (uint s = 0u; s < 8u; ++s) {
+                if (l0 + s < chunk_len) {
+                    uint li = l0 + s;
+                    acc = fma(LLOYD4[(packed >> (s * 4u)) & 0xFu], lds_stage[li >> 5u][li & 31u], acc);
+                }
+            }
+        }
+    } else if (bits == 2u) {
+        uint w_start = col_base >> 4u;
+        uint n_words = (chunk_len + 15u) >> 4u;
+        if (lane < n_words) {
+            uint packed = w_u32[word_base + w_start + lane];
+            uint l0     = lane * 16u;
+            for (uint s = 0u; s < 16u; ++s) {
+                if (l0 + s < chunk_len) {
+                    uint li = l0 + s;
+                    acc = fma(LLOYD2[(packed >> (s * 2u)) & 0x3u], lds_stage[li >> 5u][li & 31u], acc);
+                }
+            }
+        }
+    } else if (bits == 1u) {
+        uint w_start = col_base >> 5u;
+        uint n_words = (chunk_len + 31u) >> 5u;
+        if (lane < n_words) {
+            uint packed = w_u32[word_base + w_start + lane];
+            uint l0     = lane * 32u;
+            for (uint s = 0u; s < 32u; ++s) {
+                if (l0 + s < chunk_len) {
+                    uint li = l0 + s;
+                    float v = ((packed >> s) & 1u) != 0u ? 1.0f : -1.0f;
+                    acc = fma(v, lds_stage[li >> 5u][li & 31u], acc);
+                }
+            }
+        }
+    } else {
+        for (uint i = lane; i < chunk_len; i += 32u) {
+            uint col = col_base + i;
+            uint wi  = col / 10u;
+            uint si  = col % 10u;
+            uint q   = (w_u32[word_base + wi] >> (si * 3u)) & 0x7u;
+            acc = fma(LLOYD3[q], lds_stage[i >> 5u][i & 31u], acc);
+        }
+    }
+    return acc;
+}
+
+float eval_u_elem(uint byte_off, uint bits, uint qmode, float scale, uint row, uint total_rows, uint e8_word_off) {
+    if (qmode == 1u) {
+        uint n_blk = total_rows >> 3u;
+        uint b     = row >> 3u;
+        if (b < n_blk) {
+            return decode_e8_coord(e8_word_off, b, row & 7u, byte_off) * scale;
+        }
+        uint t         = row - (n_blk << 3u);
+        uint tail_byte = byte_off + n_blk * 2u + (t >> 2u);
+        uint tw        = w_u32[tail_byte >> 2u];
+        uint tb        = (tw >> ((tail_byte & 3u) * 8u)) & 0xFFu;
+        uint q         = (tb >> ((t & 3u) * 2u)) & 0x3u;
+        return LLOYD2[q] * scale;
+    }
+    uint u_word_base = byte_off >> 2u;
+    float u_val = 0.0f;
+    if (bits == 4u) {
+        uint w = w_u32[u_word_base + (row >> 3u)];
+        u_val  = LLOYD4[(w >> ((row & 7u) * 4u)) & 0xFu];
+    } else if (bits == 2u) {
+        uint w = w_u32[u_word_base + (row >> 4u)];
+        u_val  = LLOYD2[(w >> ((row & 15u) * 2u)) & 0x3u];
+    } else if (bits == 1u) {
+        uint w = w_u32[u_word_base + (row >> 5u)];
+        u_val  = ((w >> (row & 31u)) & 1u) != 0u ? 1.0f : -1.0f;
+    } else {
+        uint w = w_u32[u_word_base + (row / 10u)];
+        u_val  = LLOYD3[(w >> ((row % 10u) * 3u)) & 0x7u];
+    }
+    return u_val * scale;
+}
+
+void main() {
+    uint lane    = gl_LocalInvocationID.x;
+    uint wave_id = gl_LocalInvocationID.y;
+    uint tid     = wave_id * 32u + lane;
+    uint stage   = pc.flags & 1u;
+    bool has_e8  = (pc.flags & 2u) != 0u;
+    bool do_gsr  = (pc.flags & 4u) != 0u;
+    bool accum_y = (pc.flags & 8u) != 0u;
+
+    uint e8_word_off = has_e8 ? meta_u32[pc.mode_desc_off + pc.rank * 4u] : 0u;
+
+    if (stage == 0u) {
+        uint k = gl_WorkGroupID.x * 4u + wave_id;
+        bool active_mode = (k < pc.rank);
+
+        uint bits = 2u, qmode = 0u, byte_off = 0u;
+        float scale = 0.0f;
+        if (active_mode) {
+            decode_mode_meta(k, bits, qmode, scale, byte_off);
+        }
+
+        if (!do_gsr) {
+            if (!active_mode) return;
+            float dot_val = wave32_dot_quant_global_x(
+                pc.v_payload_off + byte_off, bits, qmode, scale, pc.cols, lane, e8_word_off);
+            if (lane == 0u) {
+                uint alpha_word = meta_u32[pc.alpha_off + (k >> 1u)];
+                vec2 a2         = unpackHalf2x16(alpha_word);
+                float alpha_k   = ((k & 1u) == 0u) ? a2.x : a2.y;
+                c_latent[k]     = alpha_k * dot_val;
+            }
+        } else {
+            uint64_t seed_r = uint64_t(meta_u32[pc.mode_desc_off + pc.rank * 4u + 1u])
+                            | (uint64_t(meta_u32[pc.mode_desc_off + pc.rank * 4u + 2u]) << 32u);
+            float acc = 0.0f;
+            uint n_full = pc.cols & ~255u;
+            uint blk_idx = 0u;
+            for (uint col_base = 0u; col_base < n_full; col_base += 256u, ++blk_idx) {
+                lds_stage[tid >> 5u][tid & 31u] = x_in[col_base + tid];
+                lds_stage[(tid + 128u) >> 5u][(tid + 128u) & 31u] = x_in[col_base + tid + 128u];
+                memoryBarrierShared();
+                barrier();
+
+                gsr_rht256_in_lds(seed_r, blk_idx, false);
+
+                if (active_mode) {
+                    acc += wave32_dot_quant_lds_256(
+                        pc.v_payload_off + byte_off, bits, qmode, col_base, 256u, lane, e8_word_off);
+                }
+                barrier();
+            }
+            if (pc.cols > n_full) {
+                uint rem = pc.cols - n_full;
+                for (uint i = tid; i < rem; i += 128u) {
+                    lds_stage[i >> 5u][i & 31u] = x_in[n_full + i];
+                }
+                memoryBarrierShared();
+                barrier();
+                if (active_mode) {
+                    acc += wave32_dot_quant_lds_256(
+                        pc.v_payload_off + byte_off, bits, qmode, n_full, rem, lane, e8_word_off);
+                }
+            }
+            float total = subgroupAdd(acc) * scale;
+            if (active_mode && lane == 0u) {
+                uint alpha_word = meta_u32[pc.alpha_off + (k >> 1u)];
+                vec2 a2         = unpackHalf2x16(alpha_word);
+                float alpha_k   = ((k & 1u) == 0u) ? a2.x : a2.y;
+                c_latent[k]     = alpha_k * total;
+            }
+        }
+    } else {
+        if (!do_gsr) {
+            uint row = gl_WorkGroupID.x * 128u + wave_id * 32u + lane;
+            float acc = 0.0f;
+
+            for (uint k_base = 0u; k_base < pc.rank; k_base += 32u) {
+                if (wave_id == 0u) {
+                    uint k_load = k_base + lane;
+                    lds_stage[8u][lane] = (k_load < pc.rank) ? c_latent[k_load] : 0.0f;
+                }
+                memoryBarrierShared();
+                barrier();
+
+                uint k_end = min(32u, pc.rank - k_base);
+                if (row < pc.rows) {
+                    for (uint dk = 0u; dk < k_end; ++dk) {
+                        uint k = k_base + dk;
+                        uint bits, qmode, byte_off;
+                        float scale;
+                        decode_mode_meta(pc.rank + k, bits, qmode, scale, byte_off);
+                        float u_sc = eval_u_elem(pc.u_payload_off + byte_off, bits, qmode, scale, row, pc.rows, e8_word_off);
+                        acc = fma(u_sc, lds_stage[8u][dk], acc);
+                    }
+                }
+                barrier();
+            }
+            if (row < pc.rows) {
+                y_out[row] = accum_y ? (y_out[row] + acc) : acc;
+            }
+        } else {
+            // Fused Stage 1 + inverse GSR-BlockRHT-256 (Q_L^T) over 256-row block
+            uint blk_idx  = gl_WorkGroupID.x;
+            uint row_base = blk_idx * 256u;
+            uint64_t seed_l = uint64_t(meta_u32[pc.mode_desc_off + pc.rank * 4u + 3u])
+                            | (uint64_t(meta_u32[pc.mode_desc_off + pc.rank * 4u + 4u]) << 32u);
+
+            for (uint half_blk = 0u; half_blk < 2u; ++half_blk) {
+                uint local_r = half_blk * 128u + tid;
+                uint row     = row_base + local_r;
+                float acc    = 0.0f;
+
+                for (uint k_base = 0u; k_base < pc.rank; k_base += 32u) {
+                    if (wave_id == 0u) {
+                        uint k_load = k_base + lane;
+                        lds_stage[8u][lane] = (k_load < pc.rank) ? c_latent[k_load] : 0.0f;
+                    }
+                    memoryBarrierShared();
+                    barrier();
+
+                    uint k_end = min(32u, pc.rank - k_base);
+                    if (row < pc.rows) {
+                        for (uint dk = 0u; dk < k_end; ++dk) {
+                            uint k = k_base + dk;
+                            uint bits, qmode, byte_off;
+                            float scale;
+                            decode_mode_meta(pc.rank + k, bits, qmode, scale, byte_off);
+                            float u_sc = eval_u_elem(pc.u_payload_off + byte_off, bits, qmode, scale, row, pc.rows, e8_word_off);
+                            acc = fma(u_sc, lds_stage[8u][dk], acc);
+                        }
+                    }
+                    barrier();
+                }
+                lds_stage[local_r >> 5u][local_r & 31u] = acc;
+                memoryBarrierShared();
+                barrier();
+            }
+
+            if (row_base + 256u <= pc.rows) {
+                gsr_rht256_in_lds(seed_l, blk_idx, true);
+            }
+
+            uint r0 = row_base + tid;
+            uint r1 = row_base + tid + 128u;
+            if (r0 < pc.rows) {
+                float v0 = lds_stage[tid >> 5u][tid & 31u];
+                y_out[r0] = accum_y ? (y_out[r0] + v0) : v0;
+            }
+            if (r1 < pc.rows) {
+                float v1 = lds_stage[(tid + 128u) >> 5u][(tid + 128u) & 31u];
+                y_out[r1] = accum_y ? (y_out[r1] + v1) : v1;
+            }
+        }
+    }
+}
