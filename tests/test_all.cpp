@@ -6610,18 +6610,22 @@ int main() {
         ops::MeraMoePoolOp mera_bad{};
         const bool m_tamper_rejected = !mera_bad.deserialize(mwire.data(), mwire.size());
         std::vector<float> xm(MN), ym_avx(MM, 0.0f), ym_ref(MM, 0.0f);
-        for (float& x : xm) x = nd131(rng131);
-        mera_dec.gemv_expert_avx2(0u, xm.data(), ym_avx.data(), nullptr);
         const auto W0_dec = mera_dec.dequantize_expert(0u);
         double m_parity = 0.0;
-        for (uint32_t r = 0u; r < MM; ++r) {
-            const float yd = simd::dot_f32_avx2(W0_dec.data() + static_cast<size_t>(r) * MN, xm.data(), MN);
-            m_parity = std::max(m_parity, std::abs(static_cast<double>(ym_avx[r] - yd)));
-            ym_ref[r] = simd::dot_f32_avx2(exps_m[0].data() + static_cast<size_t>(r) * MN, xm.data(), MN);
+        double m_dot_sum = 0.0, m_nref_sum = 0.0, m_navx_sum = 0.0;
+        for (uint32_t t = 0u; t < 16u; ++t) {
+            for (float& x : xm) x = nd131(rng131);
+            mera_dec.gemv_expert_avx2(0u, xm.data(), ym_avx.data(), nullptr);
+            for (uint32_t r = 0u; r < MM; ++r) {
+                const float yd = simd::dot_f32_avx2(W0_dec.data() + static_cast<size_t>(r) * MN, xm.data(), MN);
+                m_parity = std::max(m_parity, std::abs(static_cast<double>(ym_avx[r] - yd)));
+                ym_ref[r] = simd::dot_f32_avx2(exps_m[0].data() + static_cast<size_t>(r) * MN, xm.data(), MN);
+            }
+            m_dot_sum  += static_cast<double>(simd::dot_f32_avx2(ym_ref.data(), ym_avx.data(), MM));
+            m_nref_sum += static_cast<double>(simd::dot_f32_avx2(ym_ref.data(), ym_ref.data(), MM));
+            m_navx_sum += static_cast<double>(simd::dot_f32_avx2(ym_avx.data(), ym_avx.data(), MM));
         }
-        const double m_cos = simd::dot_f32_avx2(ym_ref.data(), ym_avx.data(), MM) /
-            std::sqrt(std::max(1e-18, static_cast<double>(simd::dot_f32_avx2(ym_ref.data(), ym_ref.data(), MM)) *
-                                      static_cast<double>(simd::dot_f32_avx2(ym_avx.data(), ym_avx.data(), MM))));
+        const double m_cos = m_dot_sum / std::sqrt(std::max(1e-18, m_nref_sum * m_navx_sum));
         const bool mera_ok = m_rt && m_tamper_rejected && (m_cos >= 0.950) && (m_parity < 1e-4);
 
         // C. Cross-Depth Symplectic Floquet Bank ("FLOQ"): 6 middle layers, 2 period templates
