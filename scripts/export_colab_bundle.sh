@@ -213,16 +213,18 @@ EOF
 )
 
 # Verify archive integrity, zero .git entries, zero .py entries, and CMakeLists.txt presence
+# Capture listing once (avoids SIGPIPE/141 race with `set -o pipefail` + `grep -q` on Colab!)
 unzip -tq "${ZIP_TMP}"
-if unzip -Z1 "${ZIP_TMP}" | grep -Eq '(^|/)\.git(/|$)'; then
+ZIP_LIST="$(unzip -Z1 "${ZIP_TMP}")"
+if grep -Eq '(^|/)\.git(/|$)' <<< "${ZIP_LIST}"; then
     echo "ERROR: .git entry found inside generated zip!" >&2
     exit 1
 fi
-if unzip -Z1 "${ZIP_TMP}" | grep -Eq '\.py$'; then
+if grep -Eq '\.py$' <<< "${ZIP_LIST}"; then
     echo "ERROR: .py entry found inside generated zip!" >&2
     exit 1
 fi
-if ! unzip -Z1 "${ZIP_TMP}" | grep -Fxq "spectral-stream-cpp/CMakeLists.txt"; then
+if ! grep -Fxq "spectral-stream-cpp/CMakeLists.txt" <<< "${ZIP_LIST}"; then
     echo "ERROR: spectral-stream-cpp/CMakeLists.txt missing from zip!" >&2
     exit 1
 fi
