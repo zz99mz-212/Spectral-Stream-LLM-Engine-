@@ -5092,6 +5092,7 @@ public:
                         ops::SuperpositionMoeOp sup_pool;
                         if (!sup_pool.deserialize(span.data(), span.size()) || sup_pool.experts.empty()) {
                             rep.audit_report.decode_failures++;
+                            reader.evict_entry_pages(e);
                             continue;
                         }
                         const auto& exps = git->second;
@@ -5210,6 +5211,7 @@ public:
                             rep.audit_report.total_audited_fp16_bytes   += e.raw_fp16_bytes;
                             rep.audit_report.total_audited_native_bytes += e.native_bytes;
                         }
+                        reader.evict_entry_pages(e);
                         continue;
                     }
                     if (entry_fmt != CompressionFormat::QAWM_MOE_V12) continue;
@@ -5221,6 +5223,7 @@ public:
                     ops::QawmPoolOp pool;
                     if (!pool.deserialize(span.data(), span.size(), e.native_bytes) || pool.experts.empty()) {
                         rep.audit_report.decode_failures++;
+                        reader.evict_entry_pages(e);
                         continue;
                     }
                     const auto& exps = git->second;
@@ -5370,6 +5373,7 @@ public:
                         rep.audit_report.total_audited_fp16_bytes   += e.raw_fp16_bytes;
                         rep.audit_report.total_audited_native_bytes += e.native_bytes;
                     }
+                    reader.evict_entry_pages(e);
                 }
 
                 if (moe_samples_audited > 0u) {

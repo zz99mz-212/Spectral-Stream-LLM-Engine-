@@ -391,6 +391,11 @@ public:
         void* p = ::mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
         if (p == MAP_FAILED) { ::close(fd); return fail_q(q_out, tesseract::QuarantineReason::TRUNCATED_PAYLOAD, "mmap_failed"); }
         out.fd_ = fd; out.file_size_ = fsz; out.mapped_ = static_cast<const uint8_t*>(p);
+#if defined(__linux__)
+        // Integrity + audit passes walk the archive front-to-back; tell the kernel it
+        // may aggressively drop already-consumed pages instead of growing RSS.
+        ::madvise(p, fsz, MADV_SEQUENTIAL);
+#endif
         const uint32_t magic32 = kernels::read_le<uint32_t>(out.mapped_);
         const bool is_legacy_le = (std::memcmp(out.mapped_, "STR2", 4u) == 0) && (magic32 == kLegacyStr2Magic);
         const bool ok = is_legacy_le ? out.parse_legacy_str2(q_out) : out.parse_v12_header(q_out);
@@ -430,7 +435,12 @@ public:
         const size_t total = static_cast<size_t>(e.wire_bytes);
         constexpr size_t kChunk = 16ULL * 1024ULL * 1024ULL;
         if (total <= kChunk) {
-            return crc32c_compute(mapped_ + e.data_offset, total) == e.payload_crc32c;
+            const bool ok = crc32c_compute(mapped_ + e.data_offset, total) == e.payload_crc32c;
+            // Drop the touched pages from this process's RSS immediately. File-backed
+            // MAP_PRIVATE pages otherwise accumulate across every entry and push the
+            // baker's VmHWM to ~archive_size above its true working set.
+            evict_file_range(static_cast<size_t>(e.data_offset), total);
+            return ok;
         }
         uint32_t crc_state = 0xFFFFFFFFu;
         for (size_t off = 0u; off < total; off += kChunk) {
@@ -483,6 +493,7 @@ public:
             const size_t total = ptr ? static_cast<size_t>(e.wire_bytes) : 0u;
             if (!ptr || total <= kChunk) {
                 leaves.push_back(compute_entry_leaf_digest(entry_names_[i], e, ptr, total));
+                evict_file_range(static_cast<size_t>(e.data_offset), total);
             } else {
                 tesseract::Sha256 h; const uint8_t sep = 0x00u;
                 h.update("spectral.sstr_v12_leaf"); h.update(&sep, 1); h.update(entry_names_[i]); h.update(&sep, 1);

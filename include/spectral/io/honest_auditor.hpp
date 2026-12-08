@@ -2091,8 +2091,18 @@ public:
         std::vector<float> w_ref;
         std::vector<float> x_test;
 
+        // Keep the archive's resident set bounded: every entry's mmap pages are
+        // dropped from RSS as soon as that entry has been audited (including all
+        // early-continue paths). VmHWM otherwise grows by ~archive size.
+        struct EvictOnExit {
+            const SstrContainerReader& r;
+            const SstrTocEntryV2& e;
+            ~EvictOnExit() { r.evict_entry_pages(e); }
+        };
+
         for (size_t i = 0; i < reader.entries().size(); ++i) {
             const auto& e = reader.entries()[i];
+            EvictOnExit evict_guard{reader, e};
             if ((e.entry_flags & kEntryFlagMetadata) != 0u) continue;
             const auto fmt = static_cast<CompressionFormat>(e.format);
             if (fmt == CompressionFormat::REAP_DESTRUCTIVE || e.wire_bytes == 0) {
