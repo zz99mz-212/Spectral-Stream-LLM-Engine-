@@ -31,6 +31,8 @@
 #include <functional>
 #include <immintrin.h>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <numeric>
 #include <string>
 #include <utility>
@@ -5558,10 +5560,16 @@ struct QawmPoolOp {
         }
 
         kernels::CCXThreadPool& pool = kernels::CCXThreadPool::global();
-        const uint32_t bs = std::max<uint32_t>(1u, batch_size);
+        const size_t mat_elems = static_cast<size_t>(out_dim) * in_dim;
+        // Cap the FP32 scratch batch by a byte budget: bs * M * N * 4 was up to
+        // 377 MiB at the default batch of 8 for a 2304x5120 expert. MXFP4-native
+        // shards never allocate this at all; mixed FP16/FP8 shards now stay <=128 MiB.
+        constexpr size_t kMoeScratchBudgetBytes = 128ull * 1024ull * 1024ull;
+        const uint32_t scratch_cap = static_cast<uint32_t>(std::max<size_t>(
+            1u, kMoeScratchBudgetBytes / std::max<size_t>(1u, mat_elems * sizeof(float))));
+        const uint32_t bs = std::max<uint32_t>(1u, std::min<uint32_t>(batch_size, scratch_cap));
         const uint32_t p = std::min<uint32_t>(vdim, static_cast<uint32_t>(rb) + 12u);
         const size_t sketch_sz = static_cast<size_t>(p) * vdim;
-        const size_t mat_elems = static_cast<size_t>(out_dim) * in_dim;
 
         // Reusable pre-allocated aligned scratch pool (only allocated on demand if non-MXFP4 experts exist!)
         std::vector<AlignedVec<float>> scratch_w;
@@ -5618,7 +5626,19 @@ struct QawmPoolOp {
                 if (cluster_counts[c] > 0u) Z_sketch[c].assign(sketch_sz, 0.0);
             }
             const size_t n_thr_p1 = std::max<size_t>(1u, pool.num_threads());
-            std::vector<std::vector<double>> thr_z(n_thr_p1, std::vector<double>(sketch_sz, 0.0));
+            // Per-thread sketch accumulators, allocated lazily: a parallel batch of
+            // `bs` experts touches at most `bs` distinct thread ids, so we never
+            // materialize one full sketch per hardware thread (was ~134 MiB).
+            std::vector<std::unique_ptr<std::vector<double>>> thr_z(n_thr_p1);
+            std::mutex thr_z_mu;
+            auto thr_slot = [&](size_t tid) -> std::vector<double>& {
+                auto& p = thr_z[tid % n_thr_p1];
+                if (!p) {
+                    std::lock_guard<std::mutex> lk(thr_z_mu);
+                    if (!p) p = std::make_unique<std::vector<double>>(sketch_sz, 0.0);
+                }
+                return *p;
+            };
 
             // Probe if experts support zero-alloc direct MXFP4 path
             std::vector<moe_detail::RawMxfp4ExpertDesc> mxfp4_descs(bs);
@@ -5628,8 +5648,8 @@ struct QawmPoolOp {
             for (uint16_t cid = 0u; cid < C; ++cid) {
                 const auto& members = cluster_members[cid];
                 if (members.empty()) continue;
-                for (size_t ti = 0u; ti < n_thr_p1; ++ti) {
-                    std::fill(thr_z[ti].begin(), thr_z[ti].end(), 0.0);
+                for (auto& p : thr_z) {
+                    if (p) std::fill(p->begin(), p->end(), 0.0);
                 }
 
                 for (size_t pos = 0u; pos < members.size(); pos += bs) {
@@ -5676,8 +5696,7 @@ struct QawmPoolOp {
                     }
 
                     auto sketch_range = [&](size_t b0, size_t b1, size_t tid) {
-                        const size_t tslot = tid % n_thr_p1;
-                        double* z_dst = thr_z[tslot].data();
+                        double* z_dst = thr_slot(static_cast<size_t>(tid)).data();
                         for (size_t b = b0; b < b1; ++b) {
                             if (!batch_ok[b]) continue;
                             const uint32_t e = members[pos + b];
@@ -5743,8 +5762,8 @@ struct QawmPoolOp {
                 }
                 // Deterministic reduction of per-thread sketches into Z_sketch[cid]
                 double* dst = Z_sketch[cid].data();
-                for (size_t ti = 0u; ti < n_thr_p1; ++ti) {
-                    moe_detail::axpy_f64_avx2(1.0, thr_z[ti].data(), dst, static_cast<uint32_t>(sketch_sz));
+                for (auto& p : thr_z) {
+                    if (p) moe_detail::axpy_f64_avx2(1.0, p->data(), dst, static_cast<uint32_t>(sketch_sz));
                 }
             }
         }

@@ -4710,6 +4710,11 @@ public:
                     }
 
                     const uint32_t rstride = engram_packed_row_bytes(cols, ebits);
+                    // Bound the reusable streaming chunk to ~8 MiB regardless of row
+                    // width (was 65,536 rows x cols x 4 B = 1.34 GiB at cols=5120).
+                    const size_t engram_chunk_rows = std::max<size_t>(1u, std::min<size_t>(
+                        kEngramChunkRows,
+                        (8u * 1024u * 1024u) / (static_cast<size_t>(cols) * sizeof(float))));
                     if (shdr.row_dim == 0u) {
                         shdr.row_dim    = cols;
                         shdr.row_stride = rstride;
@@ -4728,9 +4733,9 @@ public:
                         // ESLB v2: Parallel quantized 1/2/4/8-bit dense streaming with reusable chunk buffer (near-zero page faults!)
                         uint32_t table_crc = 0u;
                         std::vector<uint8_t> packed_chunk;
-                        AlignedVec<float> wf_chunk(std::min<size_t>(kEngramChunkRows, total_rows) * cols);
-                        for (size_t r0 = 0; r0 < static_cast<size_t>(total_rows); r0 += kEngramChunkRows) {
-                            const size_t rcnt = std::min<size_t>(kEngramChunkRows, static_cast<size_t>(total_rows) - r0);
+                        AlignedVec<float> wf_chunk(std::min<size_t>(engram_chunk_rows, total_rows) * cols);
+                        for (size_t r0 = 0; r0 < static_cast<size_t>(total_rows); r0 += engram_chunk_rows) {
+                            const size_t rcnt = std::min<size_t>(engram_chunk_rows, static_cast<size_t>(total_rows) - r0);
                             if (wf_chunk.size() < rcnt * cols) wf_chunk.resize(rcnt * cols);
                             if (!index.read_tensor_rows_f32_into(name, r0, rcnt, wf_chunk.data(), true)) continue;
                             packed_chunk.resize(rcnt * rstride);
@@ -4768,7 +4773,7 @@ public:
                             64ULL, fold_budget / std::max<uint64_t>(1ULL, 3ULL * rstride));
 
                         // Reusable chunk buffer across Pass 1 + Pass 2 -> near-zero minor page faults!
-                        AlignedVec<float> wf_chunk(std::min<size_t>(kEngramChunkRows, total_rows) * cols);
+                        AlignedVec<float> wf_chunk(std::min<size_t>(engram_chunk_rows, total_rows) * cols);
 
                         // Pass 1: Streaming 65,536-row L2 norms -> exact Top-K_hot min-heap
                         using NormRow = std::pair<float, uint64_t>;
@@ -4780,8 +4785,8 @@ public:
                         std::priority_queue<NormRow, std::vector<NormRow>, MinNormCmp> top_heap;
                         std::vector<float> chunk_norms;
                         if (K_hot > 0ULL) {
-                            for (size_t r0 = 0; r0 < static_cast<size_t>(total_rows); r0 += kEngramChunkRows) {
-                                const size_t rcnt = std::min<size_t>(kEngramChunkRows, static_cast<size_t>(total_rows) - r0);
+                            for (size_t r0 = 0; r0 < static_cast<size_t>(total_rows); r0 += engram_chunk_rows) {
+                                const size_t rcnt = std::min<size_t>(engram_chunk_rows, static_cast<size_t>(total_rows) - r0);
                                 if (wf_chunk.size() < rcnt * cols) wf_chunk.resize(rcnt * cols);
                                 if (!index.read_tensor_rows_f32_into(name, r0, rcnt, wf_chunk.data(), true)) continue;
                                 chunk_norms.resize(rcnt);
@@ -4834,9 +4839,9 @@ public:
 
                         std::vector<std::pair<uint32_t, size_t>> hot_list;
                         std::vector<uint32_t> cold_locals;
-                        cold_locals.reserve(std::min<size_t>(kEngramChunkRows, total_rows));
-                        for (size_t r0 = 0; r0 < static_cast<size_t>(total_rows); r0 += kEngramChunkRows) {
-                            const size_t rcnt = std::min<size_t>(kEngramChunkRows, static_cast<size_t>(total_rows) - r0);
+                        cold_locals.reserve(std::min<size_t>(engram_chunk_rows, total_rows));
+                        for (size_t r0 = 0; r0 < static_cast<size_t>(total_rows); r0 += engram_chunk_rows) {
+                            const size_t rcnt = std::min<size_t>(engram_chunk_rows, static_cast<size_t>(total_rows) - r0);
                             if (wf_chunk.size() < rcnt * cols) wf_chunk.resize(rcnt * cols);
                             if (!index.read_tensor_rows_f32_into(name, r0, rcnt, wf_chunk.data(), true)) continue;
 

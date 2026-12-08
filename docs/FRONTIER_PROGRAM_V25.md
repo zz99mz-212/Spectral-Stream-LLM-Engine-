@@ -318,13 +318,17 @@ verification, with uncertainty reported.
 - [x] Notebook contract lint: `scripts/validate_colab_notebook.sh` (binaries, marker, endpoints, parser, pre-flight tokens).
 - [x] Pre-flight metrics marker/endpoint/parser mismatches found by the audit and fixed in the notebook.
 - [x] Numerical stability: double-accumulated AVX2 reductions in MERA basis construction; Test 131 passes at `-O1`, `-O3`, Clang and under ASan/UBSan.
+- [x] Notebook self-test assertions replayed against real-config `spectral-serve` output: `fallback=0`, `hot_path_heap_allocs=0`, `fdir recovered=true`, `faults=1`.
 - [x] Real-config `spectral-serve --self-test` OOM/hang fixed: skip synthetic weight init for checkpoints with `hidden_size >= 1024`.
 - [x] Heap-buffer-overflow in non-power-of-two RHT fixed with a block-diagonal orthogonal decomposition; `KvPolar2BitCache(head_dim=5120)` regression Test 158. ASan clean.
 
 ### P2 — Memory envelope
-- Inventory the remaining working-set hot spots; free phase-scoped buffers before audit; reuse scratch.
-- Add the metabolic governor with a hard RSS contract and replayable decisions.
-- Target: pre-flight `layer_000` under the documented 900 MiB strict cap, then 450 MiB.
+- [x] MoE sketch accumulators allocated lazily per participating thread (was one full sketch per hardware thread, ~134 MiB).
+- [x] MoE FP32 batch scratch capped by a 128 MiB byte budget (was up to ~377 MiB at batch=8 for a 2304x5120 expert).
+- [x] Engram streaming chunk bounded to ~8 MiB (was 65,536 rows x cols x 4 B = 1.34 GiB at cols=5120).
+- [ ] Inventory the remaining working-set hot spots; free phase-scoped buffers before audit; reuse scratch.
+- [ ] Add the metabolic governor with a hard RSS contract and replayable decisions.
+- [ ] Target: pre-flight `layer_000` under the documented 900 MiB strict cap, then 450 MiB.
 
 ### P3 — Quality frontier
 - KS-4 closed-loop sequential error-compensated calibration on 12 real layers.
