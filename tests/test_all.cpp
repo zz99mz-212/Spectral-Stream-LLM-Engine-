@@ -66,6 +66,8 @@
 #include <cstdlib>
 #include <fstream>
 #include <new>
+#include <sys/mman.h>
+#include <unistd.h>
 #include "spectral/kernels/avx2_primitives.hpp"
 #include "spectral/ops/orthogonal_transform.hpp"
 #include "spectral/math/spectral_linalg.hpp"
@@ -151,7 +153,7 @@ static int g_failures = 0;
 } while (0)
 
 int main() {
-    std::cout << "=== Spectral-Stream-CPP v13.1 Independent Hostile Red-Team Verification Suite (127 Suites) ===\n";
+    std::cout << "=== Spectral-Stream-CPP v13.1 Independent Hostile Red-Team Verification Suite (158 Suites) ===\n";
     std::mt19937 rng(12345);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
@@ -8220,6 +8222,86 @@ int main() {
               "156. v24.0 Live HardwareTopology Auto-Tuning (Differential 12GiB/64GiB/X3D), Zero-Alloc AVX2 SmCdeqLoopOp Parity + Strong Monotonicity & FullModelRunner Bridge (0 allocs)");
     }
 
-    std::cout << "\nSummary: " << (g_failures == 0 ? "ALL 156 TEST SUITES PASSED" : std::to_string(g_failures) + " FAILED") << "\n";
+    // 157. .sstr reader bounds resident mmap pages after CRC32C + Merkle verification
+    {
+        const std::string p157 = kTmpRoot + "/test157_rss_bounded.sstr";
+        constexpr uint32_t kEntries157 = 8u;
+        constexpr size_t   kPayload157 = 4u * 1024u * 1024u; // 4 MiB per entry -> 32 MiB archive
+        std::vector<uint8_t> payload157(kPayload157);
+        for (size_t i = 0; i < payload157.size(); ++i)
+            payload157[i] = static_cast<uint8_t>((i * 131u + 7u) & 0xFFu);
+        {
+            io::SstrContainerWriter wr157(p157);
+            for (uint32_t i = 0; i < kEntries157; ++i) {
+                const std::string nm = "layers.0.probe." + std::to_string(i) + ".weight";
+                wr157.write_entry(nm, 1024u, 1024u, CompressionFormat::RAW_FP32,
+                                  PlacementTier::DDR4_PINNED, payload157.data(), payload157.size(),
+                                  payload157.size(), payload157.size());
+            }
+            wr157.finalize();
+        }
+        size_t resident157 = 0u, total157 = 0u;
+        bool crc157 = false, merkle157 = false, data157 = false;
+        {
+            io::SstrContainerReader rd157(p157, false);
+            crc157 = rd157.verify_all_crc32c();
+            merkle157 = rd157.verify_merkle_root();
+            const long pg157 = ::sysconf(_SC_PAGESIZE);
+            for (const auto& e : rd157.entries()) {
+                const uint8_t* p = rd157.tensor_data(e);
+                const uintptr_t beg = reinterpret_cast<uintptr_t>(p) & ~static_cast<uintptr_t>(pg157 - 1);
+                const uintptr_t end = (reinterpret_cast<uintptr_t>(p) + static_cast<uintptr_t>(e.wire_bytes) +
+                                       static_cast<uintptr_t>(pg157) - 1u) & ~static_cast<uintptr_t>(pg157 - 1);
+                std::vector<unsigned char> vec((end - beg) / static_cast<uintptr_t>(pg157));
+                if (::mincore(reinterpret_cast<void*>(beg), end - beg, vec.data()) == 0) {
+                    for (unsigned char v : vec) { ++total157; if ((v & 1u) != 0u) ++resident157; }
+                }
+            }
+            // Eviction must not corrupt data: pages refill transparently from the file.
+            data157 = std::memcmp(rd157.tensor_data(rd157.entries().front()),
+                                  payload157.data(), payload157.size()) == 0;
+        }
+        std::remove(p157.c_str());
+        CHECK(crc157 && merkle157 && data157 && (total157 > 0u) && (resident157 == 0u),
+              "157. .sstr reader bounds resident mmap pages after CRC32C+Merkle verify (RSS regression: " +
+              std::to_string(resident157) + "/" + std::to_string(total157) + " pages resident)");
+    }
+
+    // 158. Non-power-of-two RHT (block-diagonal orthogonal decomposition) + KvPolar2BitCache head_dim=5120
+    {
+        const size_t N158 = 5120u;
+        AlignedVec<float> orig158(N158), rot158(N158);
+        for (size_t i = 0; i < N158; ++i) {
+            orig158[i] = std::sin(0.01f * static_cast<float>(i)) + 0.1f * std::cos(0.3f * static_cast<float>(i));
+            rot158[i]  = orig158[i];
+        }
+        kernels::rht_forward_avx2(rot158.data(), N158, 0x1234ULL);
+        kernels::rht_inverse_avx2(rot158.data(), N158, 0x1234ULL);
+        double max158 = 0.0, nrm_orig = 0.0, nrm_rot = 0.0;
+        for (size_t i = 0; i < N158; ++i) {
+            max158 = std::max(max158, static_cast<double>(std::abs(orig158[i] - rot158[i])));
+            nrm_orig += static_cast<double>(orig158[i]) * orig158[i];
+            nrm_rot  += static_cast<double>(rot158[i]) * rot158[i];
+        }
+        const bool ortho158 = (max158 < 1e-3) && (std::abs(nrm_orig - nrm_rot) / std::max(1e-18, nrm_orig) < 1e-4);
+
+        // Exact regression for the real-config self-test crash: head_dim 5120 is not pow2.
+        compression::KvPolar2BitCache kv158(N158, 8u);
+        std::vector<float> k158(N158), v158(N158), q158(N158), out158(N158, 0.0f);
+        for (size_t i = 0; i < N158; ++i) {
+            k158[i] = std::cos(0.02f * static_cast<float>(i));
+            v158[i] = std::sin(0.03f * static_cast<float>(i));
+            q158[i] = std::cos(0.05f * static_cast<float>(i));
+        }
+        kv158.append_token(k158.data(), v158.data());
+        kv158.append_token(k158.data(), v158.data());
+        kv158.score_queries_compressed(q158.data(), out158.data());
+        bool finite158 = true;
+        for (float z : out158) finite158 = finite158 && std::isfinite(z);
+        CHECK(ortho158 && kv158.num_tokens() == 2u && finite158,
+              "158. Non-pow2 RHT block decomposition round-trip & KvPolar2BitCache head_dim=5120 (no OOB)");
+    }
+
+    std::cout << "\nSummary: " << (g_failures == 0 ? "ALL 158 TEST SUITES PASSED" : std::to_string(g_failures) + " FAILED") << "\n";
     return g_failures == 0 ? 0 : 1;
 }

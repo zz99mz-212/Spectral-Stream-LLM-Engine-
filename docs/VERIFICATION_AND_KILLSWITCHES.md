@@ -79,7 +79,12 @@ No codec or runtime optimization is permitted to merge into production without p
 | Verification Suite | Command | Verified Result |
 | :--- | :--- | :--- |
 | Full CMake Release Build (`-Werror`) | `cmake --build build -j$(nproc)` | **`15/15` binaries, `0` warnings** |
-| Core & NASA `SWE-193` Suite | `./build/test_all` | **`129/129 PASS`** (incl. `FI-01..FI-12`, Qronos dual-stream, DeepSeek sub-dim BPE & MoE floor guard, `LB2J` block-ITQ, `embed.weight`/`head.weight`) |
+| Core & NASA `SWE-193` Suite | `./build/test_all` | **`158/158 PASS`** (incl. `FI-01..FI-12`, Qronos dual-stream, DeepSeek sub-dim BPE & MoE floor guard, `LB2J` block-ITQ, `embed.weight`/`head.weight`, bounded `.sstr` mmap RSS, non-pow2 RHT/KV) |
+| `.sstr` audit RSS bound | `./build/test_all` (Test 157) | **`0/8200` archive pages resident after CRC32C + Merkle verify** (was ~archive size) |
+| Non-pow2 RHT / KV cache | `./build/test_all` (Test 158) | **`head_dim=5120` round-trip orthogonal, no OOB** (ASan clean) |
+| ASan + UBSan | `cmake -DSPECTRAL_SANITIZER=asan_ubsan && ./test_all` | **`158/158 PASS`, zero sanitizer reports** |
+| Real-config serve self-test | `./build/spectral-serve --cpu --self-test --fdir-self-test --port 0 --config configs/models/deepseek_v41_flash.json` | **`FDIR PASS`** (`isolated=true, faults=1, recovered=true, heap_allocs=0, max_diff=0`) |
+| Colab notebook contract | `./scripts/validate_colab_notebook.sh` | **`PASS`** (binary targets, metric marker, endpoints, role-wire parser, pre-flight tokens) |
 | Fast Kill-Switch Ablation | `./build/micro_rd_harness --ablation --ks-gate` | **`PASS`** |
 | Clang AST KG + Ricci CPG + GLSL ABI | `./build/spectral-eval --kg-gnn --cpg-audit --glsl-abi --ast --repo .` | **`7,400` nodes (`4,892` full code spans), `20,218` edges, `17/17` shaders `0` ABI mismatches, `0` static HPC bugs** |
 | v14 KG Pentad & Mutation Proof Gate | `./build/spectral-eval --pentad --hpc-deep --mutation-bench` | **`H^1=0`, `0` orphaned CLI flags, `0` broken wires, `SMT-ReadyOracle=READY` (`MALL=3.9 MiB`), `12/12` (`100%`) Mutation Recall / `0` FP** |

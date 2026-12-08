@@ -299,6 +299,38 @@ inline double dot_f32_f64_avx2(const float* __restrict a,
     return tail;
 }
 
+// Double-accumulated f32 . f32 reduction with a fixed AVX2 lane order.
+// Used where a float reduction would change result with optimization level
+// (FMA contraction / reassociation), e.g. Modified Gram-Schmidt bases.
+inline double dot_f32_f32_f64_avx2(const float* __restrict a,
+                                   const float* __restrict b,
+                                   uint32_t n) noexcept {
+    uint32_t j = 0u;
+    double tail = 0.0;
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256d acc0 = _mm256_setzero_pd();
+    __m256d acc1 = _mm256_setzero_pd();
+    __m256d acc2 = _mm256_setzero_pd();
+    __m256d acc3 = _mm256_setzero_pd();
+    for (; j + 16u <= n; j += 16u) {
+        acc0 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(a + j +  0u)), _mm256_cvtps_pd(_mm_loadu_ps(b + j +  0u)), acc0);
+        acc1 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(a + j +  4u)), _mm256_cvtps_pd(_mm_loadu_ps(b + j +  4u)), acc1);
+        acc2 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(a + j +  8u)), _mm256_cvtps_pd(_mm_loadu_ps(b + j +  8u)), acc2);
+        acc3 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(a + j + 12u)), _mm256_cvtps_pd(_mm_loadu_ps(b + j + 12u)), acc3);
+    }
+    for (; j + 4u <= n; j += 4u) {
+        acc0 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(a + j)), _mm256_cvtps_pd(_mm_loadu_ps(b + j)), acc0);
+    }
+    __m256d sum4 = _mm256_add_pd(_mm256_add_pd(acc0, acc1), _mm256_add_pd(acc2, acc3));
+    __m128d lo = _mm256_castpd256_pd128(sum4);
+    __m128d hi = _mm256_extractf128_pd(sum4, 1);
+    __m128d s2 = _mm_add_pd(lo, hi);
+    tail = _mm_cvtsd_f64(_mm_add_sd(s2, _mm_unpackhi_pd(s2, s2)));
+#endif
+    for (; j < n; ++j) tail += static_cast<double>(a[j]) * static_cast<double>(b[j]);
+    return tail;
+}
+
 // Blocked 4x2 AVX2+FMA f32*f64^T accumulation:
 // For q in [0, p), r in [0, M): Z_out[q * M + r] += scale_q[q] * dot(W[r, :], Om_T[q, :])
 // Reads each row of W ONCE across all p sketch rows!
@@ -2735,37 +2767,54 @@ struct QawmExpertSlice {
         }
     }
 
-    std::vector<uint8_t> serialize() const {
-        std::vector<uint8_t> out;
+    Qwe1ExpertHeader refreshed_header() const {
         Qwe1ExpertHeader hdr = header;
         std::memcpy(hdr.magic, "QWE1", 4u);
         uint8_t fl = 0u;
-        if (has_full_rank_mxfp4()) {
-            fl |= kQwe1FlagFullRankMxfp4;
-            hdr.flags = fl;
-            moe_detail::append_bytes(out, &hdr, sizeof(hdr));
+        if (has_full_rank_mxfp4()) fl |= kQwe1FlagFullRankMxfp4;
+        if (!gamma_fp16.empty()) fl |= kQwe1FlagHasGamma;
+        if (residual_op.rows() > 0 && residual_op.cols() > 0) fl |= kQwe1FlagHasResidual;
+        hdr.flags = fl;
+        return hdr;
+    }
+
+    void serialize_into(std::vector<uint8_t>& out) const {
+        const size_t begin = out.size();
+        const Qwe1ExpertHeader hdr = refreshed_header();
+        moe_detail::append_bytes(out, &hdr, sizeof(hdr));
+        if ((hdr.flags & kQwe1FlagFullRankMxfp4) != 0u) {
             moe_detail::append_u32(out, mxfp4_rows);
             moe_detail::append_u32(out, mxfp4_cols);
             moe_detail::append_u32(out, static_cast<uint32_t>(mxfp4_raw.size()));
             moe_detail::append_u32(out, static_cast<uint32_t>(mxfp4_scales.size()));
             moe_detail::append_bytes(out, mxfp4_raw.data(), mxfp4_raw.size());
             moe_detail::append_bytes(out, mxfp4_scales.data(), mxfp4_scales.size());
-            const uint32_t crc = qaw_crc32c(out.data(), out.size());
-            moe_detail::append_u32(out, crc);
-            return out;
+        } else {
+            for (uint16_t g : gamma_fp16) moe_detail::append_u16(out, g);
+            if ((hdr.flags & kQwe1FlagHasResidual) != 0u) residual_op.serialize_into(out);
         }
-        if (!gamma_fp16.empty()) fl |= kQwe1FlagHasGamma;
-        if (residual_op.rows() > 0 && residual_op.cols() > 0) fl |= kQwe1FlagHasResidual;
-        hdr.flags = fl;
-        moe_detail::append_bytes(out, &hdr, sizeof(hdr));
-        for (uint16_t g : gamma_fp16) moe_detail::append_u16(out, g);
-        if (fl & kQwe1FlagHasResidual) {
-            const auto qwire = residual_op.serialize();
-            moe_detail::append_bytes(out, qwire.data(), qwire.size());
-        }
-        const uint32_t crc = qaw_crc32c(out.data(), out.size());
+        const uint32_t crc = qaw_crc32c(out.data() + begin, out.size() - begin);
         moe_detail::append_u32(out, crc);
+    }
+
+    std::vector<uint8_t> serialize() const {
+        std::vector<uint8_t> out;
+        out.reserve(serialized_size());
+        serialize_into(out);
         return out;
+    }
+
+    size_t serialized_size() const {
+        const Qwe1ExpertHeader hdr = refreshed_header();
+        size_t n = sizeof(hdr);
+        if ((hdr.flags & kQwe1FlagFullRankMxfp4) != 0u) {
+            n += 4u * sizeof(uint32_t) + mxfp4_raw.size() + mxfp4_scales.size();
+        } else {
+            n += gamma_fp16.size() * 2u;
+            if ((hdr.flags & kQwe1FlagHasResidual) != 0u) n += residual_op.serialized_size();
+        }
+        n += 4u; // CRC32C trailer
+        return n;
     }
 
     bool deserialize(const uint8_t* data, size_t nbytes, uint16_t expected_dict_size, bool expect_mobe) {
@@ -3482,19 +3531,41 @@ struct QawmPoolOp {
             hdr.mobe_dict_size = 0u;
         }
 
-        // Pre-serialize QWE1 slices ONCE to compute exact expert_byte_offsets[E + 1]
         const uint16_t E = hdr.num_experts;
         const uint16_t C = hdr.num_clusters;
-        std::vector<std::vector<uint8_t>> slice_bytes(E);
+
+        // Exact expert offsets from wire sizes only: no E slices are materialized.
         std::vector<uint64_t> offsets(static_cast<size_t>(E) + 1u, 0ULL);
         for (uint16_t e = 0; e < E; ++e) {
-            slice_bytes[e] = experts[e].serialize();
-            offsets[static_cast<size_t>(e) + 1u] = offsets[e] + slice_bytes[e].size();
+            offsets[static_cast<size_t>(e) + 1u] = offsets[e] + experts[e].serialized_size();
         }
         if (out_offsets) *out_offsets = offsets;
 
-        // Build QWM1 metadata section
-        out.reserve(sizeof(hdr) + E + static_cast<size_t>(E + 1u) * 8u + 4u + static_cast<size_t>(offsets[E]) + 65536u);
+        // Pre-serialize the (small) metadata payloads so the final buffer is
+        // reserved exactly once and experts can be appended straight into it.
+        std::vector<std::vector<uint8_t>> cluster_payloads(C);
+        size_t meta_bytes = sizeof(hdr) + static_cast<size_t>(E);
+        for (uint16_t c = 0; c < C; ++c) {
+            cluster_payloads[c] = clusters[c].serialize_payload();
+            meta_bytes += 4u + cluster_payloads[c].size();
+        }
+        std::vector<std::vector<uint8_t>> mobe_payloads;
+        if (hdr.moe_mode == static_cast<uint8_t>(QawmMoeMode::MoBE) && hdr.mobe_dict_size > 0u) {
+            mobe_payloads.resize(static_cast<size_t>(C) * hdr.mobe_dict_size);
+            for (uint16_t c = 0; c < C; ++c) {
+                for (uint16_t m = 0; m < hdr.mobe_dict_size; ++m) {
+                    auto& dwire = mobe_payloads[static_cast<size_t>(c) * hdr.mobe_dict_size + m];
+                    if (c < mobe_dicts.size() && m < mobe_dicts[c].size() &&
+                        mobe_dicts[c][m].rows() > 0u && mobe_dicts[c][m].cols() > 0u) {
+                        dwire = mobe_dicts[c][m].serialize();
+                    }
+                    meta_bytes += 4u + dwire.size();
+                }
+            }
+        }
+        meta_bytes += (static_cast<size_t>(E) + 1u) * 8u + 4u;
+
+        out.reserve(meta_bytes + static_cast<size_t>(offsets[E]));
         moe_detail::append_bytes(out, &hdr, sizeof(hdr));
         for (uint16_t e = 0; e < E; ++e) {
             const uint8_t cid = (e < expert_to_cluster.size() && expert_to_cluster[e] < C)
@@ -3502,21 +3573,13 @@ struct QawmPoolOp {
             moe_detail::append_u8(out, cid);
         }
         for (uint16_t c = 0; c < C; ++c) {
-            const auto cb = clusters[c].serialize_payload();
-            moe_detail::append_u32(out, static_cast<uint32_t>(cb.size()));
-            moe_detail::append_bytes(out, cb.data(), cb.size());
+            moe_detail::append_u32(out, static_cast<uint32_t>(cluster_payloads[c].size()));
+            moe_detail::append_bytes(out, cluster_payloads[c].data(), cluster_payloads[c].size());
         }
-        if (hdr.moe_mode == static_cast<uint8_t>(QawmMoeMode::MoBE) && hdr.mobe_dict_size > 0u) {
-            for (uint16_t c = 0; c < C; ++c) {
-                for (uint16_t m = 0; m < hdr.mobe_dict_size; ++m) {
-                    std::vector<uint8_t> dwire;
-                    if (c < mobe_dicts.size() && m < mobe_dicts[c].size() &&
-                        mobe_dicts[c][m].rows() > 0u && mobe_dicts[c][m].cols() > 0u) {
-                        dwire = mobe_dicts[c][m].serialize();
-                    }
-                    moe_detail::append_u32(out, static_cast<uint32_t>(dwire.size()));
-                    moe_detail::append_bytes(out, dwire.data(), dwire.size());
-                }
+        if (!mobe_payloads.empty()) {
+            for (const auto& dwire : mobe_payloads) {
+                moe_detail::append_u32(out, static_cast<uint32_t>(dwire.size()));
+                moe_detail::append_bytes(out, dwire.data(), dwire.size());
             }
         }
         for (uint64_t off_val : offsets) moe_detail::append_u64(out, off_val);
@@ -3524,9 +3587,7 @@ struct QawmPoolOp {
         const uint32_t qwm_crc = qaw_crc32c(out.data(), out.size());
         moe_detail::append_u32(out, qwm_crc);
 
-        for (uint16_t e = 0; e < E; ++e) {
-            moe_detail::append_bytes(out, slice_bytes[e].data(), slice_bytes[e].size());
-        }
+        for (uint16_t e = 0; e < E; ++e) experts[e].serialize_into(out);
         return out;
     }
 
@@ -7923,11 +7984,11 @@ public:
             float* vk = V.data() + static_cast<size_t>(k) * N;
             for (uint16_t j = 0u; j < k; ++j) {
                 const float* vj = V.data() + static_cast<size_t>(j) * N;
-                const float d = simd::dot_f32_avx2(vk, vj, N);
-                moe_detail::axpy_f32_avx2(-d, vj, vk, N);
+                const double d = moe_detail::dot_f32_f32_f64_avx2(vk, vj, N);
+                moe_detail::axpy_f32_avx2(static_cast<float>(-d), vj, vk, N);
             }
-            const float nrm = std::sqrt(std::max(1e-18f, simd::dot_f32_avx2(vk, vk, N)));
-            for (uint32_t c = 0u; c < N; ++c) vk[c] /= nrm;
+            const double nrm = std::sqrt(std::max(1e-18, moe_detail::dot_f32_f32_f64_avx2(vk, vk, N)));
+            for (uint32_t c = 0u; c < N; ++c) vk[c] = static_cast<float>(vk[c] / nrm);
         }
 
         // 2. Build Shared Output Basis U_l [M x r_out] (Tropical SwiGLU active-cone weighted)
@@ -7954,11 +8015,11 @@ public:
             float* uk = U_cols.data() + static_cast<size_t>(k) * M;
             for (uint16_t j = 0u; j < k; ++j) {
                 const float* uj = U_cols.data() + static_cast<size_t>(j) * M;
-                const float d = simd::dot_f32_avx2(uk, uj, M);
-                for (uint32_t r = 0u; r < M; ++r) uk[r] -= d * uj[r];
+                const double d = moe_detail::dot_f32_f32_f64_avx2(uk, uj, M);
+                for (uint32_t r = 0u; r < M; ++r) uk[r] -= static_cast<float>(d) * uj[r];
             }
-            const float nrm = std::sqrt(std::max(1e-18f, simd::dot_f32_avx2(uk, uk, M)));
-            for (uint32_t r = 0u; r < M; ++r) uk[r] /= nrm;
+            const double nrm = std::sqrt(std::max(1e-18, moe_detail::dot_f32_f32_f64_avx2(uk, uk, M)));
+            for (uint32_t r = 0u; r < M; ++r) uk[r] = static_cast<float>(uk[r] / nrm);
         }
 
         // Quantize shared bases to FP16 & unpack exact quantized FP32 copies
@@ -7990,7 +8051,8 @@ public:
                 const float* wr = W + static_cast<size_t>(r) * N;
                 for (uint16_t j = 0u; j < eff_rin; ++j) {
                     tmp_wv[static_cast<size_t>(r) * eff_rin + j] =
-                        simd::dot_f32_avx2(wr, op.V_f32.data() + static_cast<size_t>(j) * N, N);
+                        static_cast<float>(moe_detail::dot_f32_f32_f64_avx2(
+                            wr, op.V_f32.data() + static_cast<size_t>(j) * N, N));
                 }
             }
             for (uint16_t i = 0u; i < eff_rout; ++i) {
@@ -8015,11 +8077,11 @@ public:
             op.perm_to_expert.push_back(e);
             int best_partner = -1;
             double best_sim = -1.0;
-            const double ne = std::sqrt(std::max(1e-18, static_cast<double>(simd::dot_f32_avx2(cores[e].data(), cores[e].data(), core_sz))));
+            const double ne = std::sqrt(std::max(1e-18, moe_detail::dot_f32_f32_f64_avx2(cores[e].data(), cores[e].data(), static_cast<uint32_t>(core_sz))));
             for (uint16_t j = static_cast<uint16_t>(e + 1u); j < E; ++j) {
                 if (used[j]) continue;
-                const double nj = std::sqrt(std::max(1e-18, static_cast<double>(simd::dot_f32_avx2(cores[j].data(), cores[j].data(), core_sz))));
-                const double sim = std::abs(static_cast<double>(simd::dot_f32_avx2(cores[e].data(), cores[j].data(), core_sz))) / (ne * nj);
+                const double nj = std::sqrt(std::max(1e-18, moe_detail::dot_f32_f32_f64_avx2(cores[j].data(), cores[j].data(), static_cast<uint32_t>(core_sz))));
+                const double sim = std::abs(moe_detail::dot_f32_f32_f64_avx2(cores[e].data(), cores[j].data(), static_cast<uint32_t>(core_sz))) / (ne * nj);
                 if (sim > best_sim) { best_sim = sim; best_partner = static_cast<int>(j); }
             }
             if (best_partner >= 0) {
@@ -8050,9 +8112,9 @@ public:
                 const std::vector<float>& C1 = cores[op.perm_to_expert[s1]];
                 // Optimal 2x2 PCA/Givens angle maximizing ||cos(th) C0 + sin(th) C1||^2:
                 // tan(2*th) = 2 * <C0, C1> / (||C0||^2 - ||C1||^2)
-                const double e00 = static_cast<double>(simd::dot_f32_avx2(C0.data(), C0.data(), core_sz));
-                const double e11 = static_cast<double>(simd::dot_f32_avx2(C1.data(), C1.data(), core_sz));
-                const double e01 = static_cast<double>(simd::dot_f32_avx2(C0.data(), C1.data(), core_sz));
+                const double e00 = moe_detail::dot_f32_f32_f64_avx2(C0.data(), C0.data(), static_cast<uint32_t>(core_sz));
+                const double e11 = moe_detail::dot_f32_f32_f64_avx2(C1.data(), C1.data(), static_cast<uint32_t>(core_sz));
+                const double e01 = moe_detail::dot_f32_f32_f64_avx2(C0.data(), C1.data(), static_cast<uint32_t>(core_sz));
                 th = 0.5 * std::atan2(2.0 * e01, e00 - e11);
             }
             const int q15 = std::clamp(static_cast<int>(std::lround(th * (32767.0 / 3.14159265358979323846))), -32767, 32767);

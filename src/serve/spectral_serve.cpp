@@ -203,7 +203,10 @@ int main(int argc, char** argv) {
         cfg.num_experts      = bp.is_moe() ? bp.n_routed_experts : 0u;
         cfg.top_k            = bp.is_moe() ? std::max<uint64_t>(1ULL, bp.num_experts_per_tok) : 0u;
         cfg.eos_token_id     = ds_cfg.eos_token_id;
-        if (!sstr_path.empty()) cfg.skip_synthetic_init = true;
+        // A real checkpoint config (hidden >= 1024) must never trigger synthetic
+        // weight init: 40 layers x 384 experts would allocate hundreds of GiB and
+        // take the host down before the self-test even starts.
+        if (!sstr_path.empty() || cfg.hidden_size >= 1024) cfg.skip_synthetic_init = true;
     } else if (!sstr_path.empty()) {
         spectral::io::SstrContainerReader peek;
         spectral::tesseract::QuarantineReceipt pq{};
@@ -335,7 +338,7 @@ int main(int argc, char** argv) {
 
     std::cout << "=== Spectral-Stream-CPP v12.0 HPC OpenAI HTTP/1.1 + SSE Server ===\n"
               << "  Listening on  : http://127.0.0.1:" << srv.bound_port() << "\n"
-              << "  Endpoints     : /health, /metrics, /v1/metrics, /v1/models, /v1/embeddings, /v1/chat/completions\n"
+              << "  Endpoints     : /health, /metrics, /v1/models, /v1/embeddings, /v1/chat/completions\n"
               << "  Backend       : "
               << (!enable_gpu ? std::string("CPU-Only AVX2 (--cpu)")
                               : (vk.has_physical_gpu()

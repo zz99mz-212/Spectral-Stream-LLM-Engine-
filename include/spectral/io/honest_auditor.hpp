@@ -2081,7 +2081,7 @@ public:
     {
         ArchiveAuditReport rep{};
         rep.total_archive_bytes = reader.file_size();
-        if (!reader.verify_integrity(&rep.quarantine)) { rep.integrity_ok = false; return rep; }
+        if (!reader.integrity_verified() && !reader.verify_integrity(&rep.quarantine)) { rep.integrity_ok = false; return rep; }
         rep.integrity_ok = true;
 
         bool any_audited = false, all_ks1 = true, all_ks2 = true, all_ks3 = true;

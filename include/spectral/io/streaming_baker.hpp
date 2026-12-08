@@ -4994,10 +4994,13 @@ public:
                 RefWeightProviderFn ref_fn = [&](const std::string& tname, const SstrTocEntryV2& e,
                                                  std::vector<float>& w_ref_out) -> bool {
                     if (!index.has_tensor(tname)) return false;
-                    const AlignedVec<float> wf = index.read_tensor_f32(tname);
+                    const size_t need = static_cast<size_t>(e.rows) * e.cols;
+                    w_ref_out.resize(need);
+                    if (!index.read_tensor_f32_into(tname, w_ref_out.data(), need,
+                                                    /*allow_parallel=*/true, /*evict_after_read=*/true)) {
+                        return false;
+                    }
                     index.evict_tensor_pages(tname);
-                    if (wf.size() != static_cast<size_t>(e.rows) * e.cols) return false;
-                    w_ref_out.assign(wf.begin(), wf.end());
                     return true;
                 };
                 OosActProviderFn oos_fn = [&](const std::string& tname, const SstrTocEntryV2& e,
@@ -5375,6 +5378,7 @@ public:
                     }
                     reader.evict_entry_pages(e);
                 }
+                if (!w_ref_audit.empty()) { w_ref_audit.clear(); w_ref_audit.shrink_to_fit(); }
 
                 if (moe_samples_audited > 0u) {
                     rep.audit_report.finalize_power_domain_summary();

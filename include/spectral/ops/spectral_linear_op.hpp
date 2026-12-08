@@ -2611,6 +2611,12 @@ struct CalderaDenseBase {
 
     static size_t header_bytes() noexcept { return 8u; }
 
+    size_t serialized_size() const noexcept {
+        if (!external_raw_bytes.empty()) return external_raw_bytes.size();
+        if (rows == 0 || cols == 0 || packed_rows.empty()) return 0u;
+        return 8u + row_scales_fp16.size() * 2u + packed_rows.size();
+    }
+
     std::vector<uint8_t> serialize() const {
         if (!external_raw_bytes.empty()) return external_raw_bytes;
         std::vector<uint8_t> out;
@@ -2729,8 +2735,7 @@ struct QawLinearOp {
     // ------------------------------------------------------------------------
     // Serialize strictly into self-contained wire buffer + CRC32C trailer
     // ------------------------------------------------------------------------
-    std::vector<uint8_t> serialize() const {
-        std::vector<uint8_t> out;
+    Qaw1WireHeaderV2 refreshed_header() const {
         Qaw1WireHeaderV2 hdr = header;
         std::memcpy(hdr.magic, "QAW1", 4u);
         hdr.version = 2u;
@@ -2758,6 +2763,12 @@ struct QawLinearOp {
         if (any_qubo) fl |= kQaw1FlagQuboUsed;
         hdr.flags = fl;
         if (!has_cal) hdr.caldera_fmt = 0u;
+        return hdr;
+    }
+
+    void serialize_into(std::vector<uint8_t>& out) const {
+        const size_t begin = out.size();
+        const Qaw1WireHeaderV2 hdr = refreshed_header();
 
         detail::append_bytes(out, &hdr, sizeof(hdr));
 
@@ -2794,27 +2805,53 @@ struct QawLinearOp {
         for (uint16_t k = 0; k < r; ++k) emit_qv(U_vecs[k]);
         for (uint16_t k = 0; k < r; ++k) emit_qv(V_vecs[k]);
 
-        if (fl & kQaw1FlagSmoothDiagIn) {
+        if (hdr.flags & kQaw1FlagSmoothDiagIn) {
             for (uint32_t j = 0; j < hdr.cols; ++j) {
                 const uint16_t v = (j < smooth_diag_in_fp16.size()) ? smooth_diag_in_fp16[j] : spectral::simd::float_to_f16(1.0f);
                 detail::append_u16(out, v);
             }
         }
-        if (fl & kQaw1FlagSmoothDiagOut) {
+        if (hdr.flags & kQaw1FlagSmoothDiagOut) {
             for (uint32_t i = 0; i < hdr.rows; ++i) {
                 const uint16_t v = (i < smooth_diag_out_fp16.size()) ? smooth_diag_out_fp16[i] : spectral::simd::float_to_f16(1.0f);
                 detail::append_u16(out, v);
             }
         }
-        if (fl & kQaw1FlagCalderaBase) {
+        if (hdr.flags & kQaw1FlagCalderaBase) {
             const auto cbytes = caldera_base.serialize();
             detail::append_u32(out, static_cast<uint32_t>(cbytes.size()));
             detail::append_bytes(out, cbytes.data(), cbytes.size());
         }
 
-        const uint32_t crc = qaw_crc32c(out.data(), out.size());
+        const uint32_t crc = qaw_crc32c(out.data() + begin, out.size() - begin);
         detail::append_u32(out, crc);
+    }
+
+    std::vector<uint8_t> serialize() const {
+        std::vector<uint8_t> out;
+        out.reserve(serialized_size());
+        serialize_into(out);
         return out;
+    }
+
+    // Exact wire size without materializing the payload (used to reserve and
+    // to compute MoE expert offsets in one pass instead of holding E slices).
+    size_t serialized_size() const {
+        const Qaw1WireHeaderV2 hdr = refreshed_header();
+        size_t n = sizeof(hdr);
+        const uint16_t r = hdr.rank;
+        n += static_cast<size_t>(r) * 2u;                 // alpha_fp16
+        n += (static_cast<size_t>(r) + 1u) / 2u;          // mode descriptors
+        auto qv_size = [](const spectral::simd::QuantVecB& qv) noexcept -> size_t {
+            return 2u + 1u + (qv.rans_compressed != 0u ? 4u : 0u) + qv.payload.size();
+        };
+        for (uint16_t k = 0; k < r; ++k) n += qv_size(U_vecs[k]);
+        for (uint16_t k = 0; k < r; ++k) n += qv_size(V_vecs[k]);
+        if (hdr.flags & kQaw1FlagSmoothDiagIn)  n += static_cast<size_t>(hdr.cols) * 2u;
+        if (hdr.flags & kQaw1FlagSmoothDiagOut) n += static_cast<size_t>(hdr.rows) * 2u;
+        if (hdr.flags & kQaw1FlagCalderaBase)   n += 4u + caldera_base.serialized_size();
+        n += 4u;                                         // CRC32C trailer
+        return n;
     }
 
     // ------------------------------------------------------------------------

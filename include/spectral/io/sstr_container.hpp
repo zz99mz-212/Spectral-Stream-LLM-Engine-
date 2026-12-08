@@ -374,6 +374,7 @@ public:
         if (this != &o) {
             cleanup();
             fd_ = o.fd_; file_size_ = o.file_size_; mapped_ = o.mapped_; hdr_ = o.hdr_; legacy_str2_ = o.legacy_str2_;
+            integrity_verified_ = o.integrity_verified_;
             config_json_ = std::move(o.config_json_); entries_ = std::move(o.entries_);
             entry_names_ = std::move(o.entry_names_); name_to_idx_ = std::move(o.name_to_idx_);
             o.fd_ = -1; o.file_size_ = 0; o.mapped_ = nullptr;
@@ -483,7 +484,12 @@ public:
         return true;
     }
 
-    bool verify_integrity(tesseract::QuarantineReceipt* q_out = nullptr) const { return verify_all_crc32c(q_out) && verify_merkle_root(q_out); }
+    bool verify_integrity(tesseract::QuarantineReceipt* q_out = nullptr) const {
+        const bool ok = verify_all_crc32c(q_out) && verify_merkle_root(q_out);
+        if (ok) integrity_verified_ = true;
+        return ok;
+    }
+    bool integrity_verified() const noexcept { return integrity_verified_; }
     tesseract::Digest256 compute_merkle_root() const {
         std::vector<tesseract::Digest256> leaves; leaves.reserve(entries_.size());
         constexpr size_t kChunk = 16ULL * 1024ULL * 1024ULL;
@@ -612,6 +618,7 @@ private:
     }
 
     void cleanup() noexcept {
+        integrity_verified_ = false;
         if (mapped_ && file_size_ > 0u) {
             evict_file_range(0u, file_size_);
             ::munmap(const_cast<uint8_t*>(mapped_), file_size_);
@@ -622,6 +629,7 @@ private:
     }
 
     int fd_ = -1; size_t file_size_ = 0; const uint8_t* mapped_ = nullptr;
+    mutable bool integrity_verified_ = false;
     SstrFileHeaderV2 hdr_{}; bool legacy_str2_ = false; std::string config_json_;
     std::vector<SstrTocEntryV2> entries_; std::vector<std::string> entry_names_;
     std::unordered_map<std::string, size_t> name_to_idx_;

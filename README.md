@@ -89,6 +89,7 @@ ctest --test-dir build --output-on-failure
 | [`docs/BINARY_FORMATS.md`](docs/BINARY_FORMATS.md) | Byte-exact wire specs (`SSTRv012`, `QAW1` v2, `QWM1`/`QWE1`, `LB2J` v3, `MPO2`, `RDEQ`, `ESLB` v2/v3, `SLOP` v2, `SCALST02`) |
 | [`docs/VERIFICATION_AND_KILLSWITCHES.md`](docs/VERIFICATION_AND_KILLSWITCHES.md) | Empirical Shannon/water-filling bounds, `nomic-embed` tables, `KS-1..KS-7`, `LKS-1..LKS-5`, Z3 SMT & NASA `SWE-193` results |
 | [`docs/FRONTIER_MATH_AND_PHYSICS.md`](docs/FRONTIER_MATH_AND_PHYSICS.md) | Five falsifiable frontier R&D algorithms (Free-Prob MP, Symplectic Vlasov-Poisson, MERA-MoE, Ollivier-Ricci, Floquet-Tropical) |
+| [`docs/FRONTIER_PROGRAM_V25.md`](docs/FRONTIER_PROGRAM_V25.md) | v25 program: raw-material-first method, independent verification, falsifiable physics/math directions, metabolic-governor architecture |
 | [`docs/LICENSING_STRATEGY.md`](docs/LICENSING_STRATEGY.md) | 7-layer Anti-Splitting Threat Model Matrix, `CLA.md` copyright chain, CPA audit playbook, IP counsel checklist |
 | [`docs/OPERATION_NEEDLE_BUBBLE.md`](docs/OPERATION_NEEDLE_BUBBLE.md) | Anti-ripoff Private-Core / Public-Shell repo split, hardened binary SDK (`libneedle_core.so`), Ed25519 attestation & watermarking |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Onboarding guide, mandatory `CLA-Accepted: SS-CLA-1.0` sign-off, engineering contract, pre-PR verification commands |

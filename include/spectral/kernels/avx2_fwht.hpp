@@ -20,8 +20,21 @@ namespace spectral::kernels {
 // In-place orthonormal Fast Walsh-Hadamard Transform on power-of-2 length n (n >= 8).
 // Vectorizes all butterfly stages using `_mm256_add_ps`/`_mm256_sub_ps` + in-register shuffles.
 inline void fwht_inplace_avx2(float* x, size_t n, bool normalize = true) noexcept {
-    if (n < 8 || (n & (n - 1)) != 0) {
-        // Scalar fallback for tiny non-8 sizes (n = 1, 2, 4)
+    if (n == 0) return;
+    if ((n & (n - 1)) != 0) {
+        // Non-power-of-two length: FWHT butterflies are only defined for pow2.
+        // Use the largest pow2 block, then recurse on the remainder. This is a
+        // block-diagonal orthogonal transform (exact inverse, norm-preserving)
+        // and never reads past x[n].
+        size_t block = 1;
+        while (block <= n / 2) block <<= 1;
+        size_t off = 0;
+        for (; off + block <= n; off += block) fwht_inplace_avx2(x + off, block, true);
+        if (off < n) fwht_inplace_avx2(x + off, n - off, true);
+        return;
+    }
+    if (n < 8) {
+        // Scalar fallback for tiny power-of-two sizes (n = 1, 2, 4).
         for (size_t len = 1; len < n; len <<= 1) {
             for (size_t i = 0; i < n; i += (len << 1)) {
                 for (size_t j = 0; j < len; ++j) {
