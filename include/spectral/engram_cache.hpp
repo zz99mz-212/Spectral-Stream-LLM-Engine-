@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "aligned_arena.hpp"
+#include "hardware_topology.hpp"
 #include "compression/kv_cache_compressor.hpp"
 #include "io/nvme_uring_slab.hpp"
 #include "io/sstr_container.hpp"
@@ -195,6 +196,10 @@ struct EngramCacheStats {
 class EngramRowCache {
 public:
     static constexpr size_t kWays = 4;
+
+    static uint64_t recommended_dram_budget_bytes() noexcept {
+        return spectral::HardwareTopology::cached().derive_tuning().engram_dram_budget_bytes;
+    }
 
     EngramRowCache(size_t num_sets, size_t row_bytes, const std::string& backing_slab_path = "")
         : num_sets_(std::max<size_t>(1, num_sets)),
@@ -632,7 +637,7 @@ struct EngramTieredConfig {
     uint32_t engram_dim         = 256;
     uint32_t engram_n_heads     = 8;
     uint32_t norm_vocab_size    = 99092;
-    size_t   ddr4_cap_bytes     = 256ULL * 1024ULL * 1024ULL; // Default 256 MB (strictly <= 16 GB max!)
+    size_t   ddr4_cap_bytes     = 256ULL * 1024ULL * 1024ULL; // Default 256 MB (0 => auto from HardwareTopology, strictly <= 16 GB max!)
     bool     use_qfhr_4bit_tier = false;
     uint8_t  engram_bits        = 0; // 0 => auto from use_qfhr_4bit_tier or ESLB v2/v3 header
     uint8_t  filter_promote_min = 1; // 1 => admit on 2nd touch (or >=0 to admit immediately)
@@ -650,6 +655,10 @@ public:
     static constexpr size_t   kWays             = 4u;
     static constexpr uint64_t kMaxDdr4CapBytes  = 16ULL * 1024ULL * 1024ULL * 1024ULL; // 16 GB strict ceiling
 
+    static uint64_t recommended_dram_budget_bytes() noexcept {
+        return spectral::HardwareTopology::cached().derive_tuning().engram_dram_budget_bytes;
+    }
+
     struct HoloTableData {
         EngramHoloTableHeader hdr{};
         std::vector<uint64_t> hot_ids;      // sorted ascending [hot_count]
@@ -666,7 +675,10 @@ public:
               kPackedRowBytes)),
           filter_2bit_(kFilterWords, 0u)
     {
-        cfg_.ddr4_cap_bytes = std::min(cfg_.ddr4_cap_bytes, kMaxDdr4CapBytes);
+        if (cfg_.ddr4_cap_bytes == 0u) {
+            cfg_.ddr4_cap_bytes = static_cast<size_t>(recommended_dram_budget_bytes());
+        }
+        cfg_.ddr4_cap_bytes = std::min<size_t>(cfg_.ddr4_cap_bytes, static_cast<size_t>(kMaxDdr4CapBytes));
         reinit_cache_layout();
         normalizer_.init_identity_vocab();
 

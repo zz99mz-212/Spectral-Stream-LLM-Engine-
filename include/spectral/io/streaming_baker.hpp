@@ -29,6 +29,7 @@
 
 #include "../aligned_arena.hpp"
 #include "../engram_cache.hpp"
+#include "../hardware_topology.hpp"
 #include "../kernels/avx2_primitives.hpp"
 #include "../kernels/canonical_tables.hpp"
 #include "../kernels/ccx_threadpool.hpp"
@@ -1641,7 +1642,11 @@ struct ClosedLoopLayerResult {
 
 class StreamingBaker {
 public:
-    explicit StreamingBaker(BakeConfig cfg = {}) : cfg_(std::move(cfg)) {}
+    explicit StreamingBaker(BakeConfig cfg = {}) : cfg_(std::move(cfg)) {
+        if (cfg_.stream_rows == 0u) {
+            cfg_.stream_rows = HardwareTopology::cached().derive_tuning().baker_stream_rows;
+        }
+    }
 
     const BakeConfig& config() const noexcept { return cfg_; }
 
@@ -2148,8 +2153,26 @@ public:
             // Protects embed_tokens (4:1-8:1 DDR4_PINNED, 0 B VRAM) and lm_head (6:1-8:1, 2.0-2.67 bpw VRAM),
             // allocates dense_attn & shared_mlp dynamically (4:1-45:1 with boundary-layer boost), and routes
             // remaining VRAM to MoE pools!
-            const uint32_t cfg_num_layers = baker_detail::parse_json_u32_field(config_json, "num_hidden_layers", 0u);
-            const uint32_t cfg_top_k      = baker_detail::parse_json_u32_field(config_json, "num_experts_per_tok", 8u);
+            // Scope config_json to text_config if present so vision_config never shadows backbone dimensions
+            std::string cfg_text_scope = config_json;
+            {
+                const size_t tc_pos = config_json.find("\"text_config\"");
+                if (tc_pos != std::string::npos) {
+                    const size_t ob = config_json.find('{', tc_pos);
+                    if (ob != std::string::npos) {
+                        int depth = 0;
+                        for (size_t i = ob; i < config_json.size(); ++i) {
+                            if (config_json[i] == '{') ++depth;
+                            else if (config_json[i] == '}' && --depth == 0) {
+                                cfg_text_scope = config_json.substr(ob, i - ob + 1u);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            const uint32_t cfg_num_layers = baker_detail::parse_json_u32_field(cfg_text_scope, "num_hidden_layers", 0u);
+            const uint32_t cfg_top_k      = baker_detail::parse_json_u32_field(cfg_text_scope, "num_experts_per_tok", 8u);
             uint32_t inferred_total_layers = cfg_num_layers;
             uint64_t total_indexed_vram_fp16 = 0ULL;
             for (const auto& kv : index.entries()) {
@@ -2348,6 +2371,10 @@ public:
             double   kg_v2_whitener_min_cov = 0.0;
             if (!cfg_.kg_prior_path.empty()) {
                 const std::string kg_raw = baker_detail::read_text_file_if_exists(cfg_.kg_prior_path);
+                if (kg_raw.empty()) {
+                    throw std::runtime_error(
+                        "Explicit --kg-prior file missing or empty (fail closed): " + cfg_.kg_prior_path);
+                }
                 const bool looks_like_v2 =
                     (kg_raw.find("\"schema_version\"") != std::string::npos) ||
                     (kg_raw.find("\"certified_feasible\"") != std::string::npos) ||
@@ -2385,7 +2412,6 @@ public:
                     (void)ops::apply_kg_prior_to_profiles(dyn_profiles, kg_prior);
                 }
             }
-            (void)kg_v2_whitener_min_cov;
 
             // Predictive Pontryagin-CBF controller (enforces discrete-time Lyapunov barrier lambda_max < 0)
             ops::PontryaginCbfControllerV19 cbf_ctrl{};
@@ -3454,6 +3480,19 @@ public:
 
                 std::vector<uint8_t> wire;
 
+                // Closed-Loop Plasma/Debye-Landau Whitener Coverage & OAS Shrinkage Floor (from certified kg_prior.json v2):
+                if (kg_v2_oas_floor > 0.0) {
+                    ep.qaw_cfg.fixed_lambda_rel = std::max(ep.qaw_cfg.fixed_lambda_rel, kg_v2_oas_floor);
+                }
+                if (kg_v2_whitener_min_cov > 0.0 && ep.X_calib != nullptr && ep.T_calib > 0u && N > 0u) {
+                    const double emp_cov = static_cast<double>(ep.T_calib) / static_cast<double>(N);
+                    if (emp_cov < kg_v2_whitener_min_cov) {
+                        const double deficit = std::clamp(1.0 - (emp_cov / kg_v2_whitener_min_cov), 0.0, 1.0);
+                        const double screen_floor = std::clamp(0.03 + 0.22 * deficit, 0.03, 0.50);
+                        ep.qaw_cfg.fixed_lambda_rel = std::max(ep.qaw_cfg.fixed_lambda_rel, screen_floor);
+                    }
+                }
+
                 // Full-Rank MXFP4 Fast Path (SF-01 / SF-02 / SF-05):
                 // Large DenseAttn & SharedMlp projections (M >= 256, N >= 256) with budget >= 1.50 bpw
                 // bypass pure low-rank SVD and encode directly via parallel MXFP4_E2M1_UE8M0 ("MXF4").
@@ -3464,10 +3503,37 @@ public:
                      fmt == CompressionFormat::MXFP4_E2M1_UE8M0) &&
                     M >= 256u && N >= 256u;
 
+                // WKB / Instanton Block-32 Quantum Tunneling pre-quantization refinement (--quant-solver tunneling):
+                // Runs BEFORE Floquet / LB2J / QAW1 dispatch in the 1.50..3.25 bpw regime (never pre-quantizing FP32
+                // weights into 1.75-bit ternary before sub-1.50 bpw low-rank QAW1 SVD!).
+                if (!use_mxfp4_dense_fastpath &&
+                    cfg_.quant_solver == "tunneling" &&
+                    !baker_detail::should_keep_uncompressed(tag, M, N) &&
+                    ep.X_calib != nullptr && ep.T_calib >= 4u &&
+                    M >= 16u && N >= 16u && eff_bpw >= 1.50 && eff_bpw < 3.25) {
+                    physics::QuantumTunnelConfig qt_cfg{};
+                    qt_cfg.max_sweeps = 3u;
+                    const auto b32_st = physics::quantum_tunnel_quantize_block32_rows(
+                        dense_w_scratch.data(), M, N, ep.X_calib, ep.T_calib, eff_bpw, qt_cfg);
+                    rep.tunneling_rows_refined += b32_st.rows_refined;
+                }
+
+                // Discrete Time-Crystal Floquet Cayley-Symplectic interior-layer path (--enable-floquet-crystal):
+                // Evaluated BEFORE try_lb2_competition so interior dense layers actually engage SYMPL_FLOQUET_V15!
+                const bool use_floquet_crystal =
+                    (!use_mxfp4_dense_fastpath &&
+                     cfg_.enable_floquet_crystal &&
+                     (dyn_role == ops::TensorClass::DenseAttn || dyn_role == ops::TensorClass::SharedMlp) &&
+                     !ops::dynamic_bpw_detail::is_boundary_layer(tag.layer_idx, inferred_total_layers) &&
+                     !baker_detail::should_keep_uncompressed(tag, M, N) &&
+                     M >= 16u && N >= 16u && M <= 16384u) ||
+                    (fmt == CompressionFormat::SYMPL_FLOQUET_V15);
+
                 // Phase 3.3 Guard on try_lb2_competition (SF-01 cap lifted: M*N <= 64M, eff_bpw <= 2.50):
                 // Eligible when dynamic_bpw in [0.25, 2.50], M*N <= 64M (never locks out 41M wo / 11M shared_mlp),
                 // AND QAW1-CD OOS_cos < 0.968 (checked before calling LittleBit2JointItqOp::fit_joint_itq!).
                 const bool try_lb2_competition =
+                    !use_floquet_crystal &&
                     (dyn_role == ops::TensorClass::DenseAttn || dyn_role == ops::TensorClass::SharedMlp) &&
                     (fmt == CompressionFormat::QAW_V12 || fmt == CompressionFormat::REVDEQ_LOOP_V12) &&
                     (!cfg_.chain_calib_dir.empty() || cfg_.mode == "frontier-loop") &&
@@ -3611,12 +3677,7 @@ public:
                     } else {
                         wire = qaw_op.serialize();
                     }
-                } else if ((cfg_.enable_floquet_crystal &&
-                            (dyn_role == ops::TensorClass::DenseAttn || dyn_role == ops::TensorClass::SharedMlp) &&
-                            !ops::dynamic_bpw_detail::is_boundary_layer(tag.layer_idx, inferred_total_layers) &&
-                            !baker_detail::should_keep_uncompressed(tag, M, N) &&
-                            M >= 16u && N >= 16u && M <= 16384u) ||
-                           fmt == CompressionFormat::SYMPL_FLOQUET_V15) {
+                } else if (use_floquet_crystal) {
                     const uint16_t eff_floq_p = (kg_v2_floquet_period >= 1u) ? kg_v2_floquet_period : 1u;
                     const uint16_t floq_r = static_cast<uint16_t>(std::min<uint32_t>(
                         16u + ((eff_floq_p >= 4u) ? 4u : 0u), std::min(M, N)));
@@ -3632,57 +3693,6 @@ public:
                         CodecRegistry::encode_matrix(fmt, dense_w_scratch.data(), M, N, ep, wire);
                     }
                 } else {
-                    // Optional WKB / Instanton Block-32 Quantum Tunneling pre-quantization refinement (--quant-solver tunneling)
-                    // v20.0: Runs block-32 Hessian tunneling on arbitrary N (incl. 5120 / 2304) whenever eff_bpw < 3.25!
-                    if (cfg_.quant_solver == "tunneling" &&
-                        !baker_detail::should_keep_uncompressed(tag, M, N) &&
-                        ep.X_calib != nullptr && ep.T_calib >= 4u &&
-                        M >= 16u && N >= 16u && eff_bpw < 3.25) {
-                        physics::QuantumTunnelConfig qt_cfg{};
-                        qt_cfg.max_sweeps = 3u;
-                        const auto b32_st = physics::quantum_tunnel_quantize_block32_rows(
-                            dense_w_scratch.data(), M, N, ep.X_calib, ep.T_calib, eff_bpw, qt_cfg);
-                        rep.tunneling_rows_refined += b32_st.rows_refined;
-                    }
-                    if (false && cfg_.quant_solver == "tunneling" &&
-                        !baker_detail::should_keep_uncompressed(tag, M, N) &&
-                        ep.X_calib != nullptr && ep.T_calib >= 4u &&
-                        M >= 16u && N >= 16u && N <= 512u && eff_bpw <= 2.50) {
-                        std::vector<float> H_loc(static_cast<size_t>(N) * N, 0.0f);
-                        const float inv_t = 1.0f / static_cast<float>(ep.T_calib);
-                        for (uint32_t t = 0u; t < ep.T_calib; ++t) {
-                            const float* xt = ep.X_calib + static_cast<size_t>(t) * N;
-                            for (uint32_t i = 0u; i < N; ++i) {
-                                const float xi = xt[i] * inv_t;
-                                float* hi = H_loc.data() + static_cast<size_t>(i) * N;
-                                for (uint32_t j = 0u; j < N; ++j) hi[j] += xi * xt[j];
-                            }
-                        }
-                        for (uint32_t i = 0u; i < N; ++i) H_loc[static_cast<size_t>(i) * N + i] += 1e-4f;
-                        const auto hgraph = physics::HessianCouplingGraph::build(
-                            H_loc.data(), N, std::min<uint32_t>(16u, N - 1u));
-                        static constexpr float kTunnelLevels[4] = {-1.5104f, -0.4528f, 0.4528f, 1.5104f};
-                        physics::QuantumTunnelConfig qt_cfg{};
-                        qt_cfg.max_sweeps = 4u;
-                        std::vector<uint8_t> q_idx(N, 0u);
-                        for (uint32_t r = 0u; r < M; ++r) {
-                            float* wr = dense_w_scratch.data() + static_cast<size_t>(r) * N;
-                            double s2 = 0.0;
-                            for (uint32_t c = 0u; c < N; ++c) s2 += static_cast<double>(wr[c]) * wr[c];
-                            const float rsc = static_cast<float>(std::sqrt(std::max(1e-12, s2 / static_cast<double>(N))));
-                            const float inv_r = 1.0f / rsc;
-                            for (uint32_t c = 0u; c < N; ++c) {
-                                const float z = wr[c] * inv_r;
-                                q_idx[c] = (z >= 0.0f) ? ((z >= 0.9816f) ? 3u : 2u) : ((z <= -0.9816f) ? 0u : 1u);
-                            }
-                            const auto st = physics::quantum_tunnel_refine_row(
-                                wr, kTunnelLevels, 4u, rsc, hgraph, H_loc.data(), q_idx.data(), qt_cfg);
-                            if (st.energy_after < st.energy_before) {
-                                for (uint32_t c = 0u; c < N; ++c) wr[c] = kTunnelLevels[q_idx[c]] * rsc;
-                                rep.tunneling_rows_refined++;
-                            }
-                        }
-                    }
                     const bool use_qronos_direct =
                         cfg_.enable_qronos_closed_loop &&
                         (fmt == CompressionFormat::QAW_V12 || fmt == CompressionFormat::REVDEQ_LOOP_V12) &&

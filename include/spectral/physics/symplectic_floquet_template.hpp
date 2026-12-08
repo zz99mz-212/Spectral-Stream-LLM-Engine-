@@ -18,9 +18,53 @@
 
 #include "../aligned_arena.hpp"
 #include "../kernels/avx2_primitives.hpp"
+#include "spectral/kernels/ccx_threadpool.hpp"
 #include "../ops/spectral_linear_op.hpp"
 
 namespace spectral::physics {
+
+namespace floquet_detail {
+
+inline void floq_axpy_avx2(float* __restrict dst, const float* __restrict src, float alpha, uint32_t n) noexcept {
+    uint32_t c = 0u;
+#if defined(__AVX2__) && defined(__FMA__)
+    const __m256 va = _mm256_set1_ps(alpha);
+    for (; c + 16u <= n; c += 16u) {
+        const __m256 d0 = _mm256_loadu_ps(dst + c);
+        const __m256 d1 = _mm256_loadu_ps(dst + c + 8u);
+        const __m256 s0 = _mm256_loadu_ps(src + c);
+        const __m256 s1 = _mm256_loadu_ps(src + c + 8u);
+        _mm256_storeu_ps(dst + c, _mm256_fmadd_ps(va, s0, d0));
+        _mm256_storeu_ps(dst + c + 8u, _mm256_fmadd_ps(va, s1, d1));
+    }
+    for (; c + 8u <= n; c += 8u) {
+        const __m256 d0 = _mm256_loadu_ps(dst + c);
+        const __m256 s0 = _mm256_loadu_ps(src + c);
+        _mm256_storeu_ps(dst + c, _mm256_fmadd_ps(va, s0, d0));
+    }
+#endif
+    for (; c < n; ++c) dst[c] += alpha * src[c];
+}
+
+inline void floq_scale_avx2(float* __restrict dst, float alpha, uint32_t n) noexcept {
+    uint32_t c = 0u;
+#if defined(__AVX2__) && defined(__FMA__)
+    const __m256 va = _mm256_set1_ps(alpha);
+    for (; c + 16u <= n; c += 16u) {
+        const __m256 d0 = _mm256_loadu_ps(dst + c);
+        const __m256 d1 = _mm256_loadu_ps(dst + c + 8u);
+        _mm256_storeu_ps(dst + c, _mm256_mul_ps(d0, va));
+        _mm256_storeu_ps(dst + c + 8u, _mm256_mul_ps(d1, va));
+    }
+    for (; c + 8u <= n; c += 8u) {
+        const __m256 d0 = _mm256_loadu_ps(dst + c);
+        _mm256_storeu_ps(dst + c, _mm256_mul_ps(d0, va));
+    }
+#endif
+    for (; c < n; ++c) dst[c] *= alpha;
+}
+
+} // namespace floquet_detail
 
 struct SymplecticFloquetLayerDelta {
     uint16_t             layer_idx   = 0u;
@@ -147,7 +191,22 @@ public:
                 const float sn = std::sin(th_q);
                 float* r0 = R_mat.data() + static_cast<size_t>(2u * p) * N;
                 float* r1 = R_mat.data() + static_cast<size_t>(2u * p + 1u) * N;
-                for (uint32_t c = 0u; c < N; ++c) {
+                uint32_t c = 0u;
+#if defined(__AVX2__) && defined(__FMA__)
+                const __m256 vcs = _mm256_set1_ps(cs);
+                const __m256 vsn = _mm256_set1_ps(sn);
+                for (; c + 8u <= N; c += 8u) {
+                    const __m256 vt0 = _mm256_loadu_ps(t0 + c);
+                    const __m256 vt1 = _mm256_loadu_ps(t1 + c);
+                    const __m256 vw0 = _mm256_loadu_ps(w0 + c);
+                    const __m256 vw1 = _mm256_loadu_ps(w1 + c);
+                    const __m256 rot0 = _mm256_fmsub_ps(vcs, vt0, _mm256_mul_ps(vsn, vt1));
+                    const __m256 rot1 = _mm256_fmadd_ps(vsn, vt0, _mm256_mul_ps(vcs, vt1));
+                    _mm256_storeu_ps(r0 + c, _mm256_sub_ps(vw0, rot0));
+                    _mm256_storeu_ps(r1 + c, _mm256_sub_ps(vw1, rot1));
+                }
+#endif
+                for (; c < N; ++c) {
                     r0[c] = w0[c] - (cs * t0[c] - sn * t1[c]);
                     r1[c] = w1[c] - (sn * t0[c] + cs * t1[c]);
                 }
@@ -156,7 +215,15 @@ public:
                 const float* tr = T.data() + static_cast<size_t>(r) * N;
                 const float* wr = W + static_cast<size_t>(r) * N;
                 float* rr = R_mat.data() + static_cast<size_t>(r) * N;
-                for (uint32_t c = 0u; c < N; ++c) rr[c] = wr[c] - tr[c];
+                uint32_t c = 0u;
+#if defined(__AVX2__) && defined(__FMA__)
+                for (; c + 8u <= N; c += 8u) {
+                    const __m256 vwr = _mm256_loadu_ps(wr + c);
+                    const __m256 vtr = _mm256_loadu_ps(tr + c);
+                    _mm256_storeu_ps(rr + c, _mm256_sub_ps(vwr, vtr));
+                }
+#endif
+                for (; c < N; ++c) rr[c] = wr[c] - tr[c];
             }
 
             // Rank-eff_r innovation delta via fast randomized subspace iteration + int8 quantization
@@ -164,32 +231,46 @@ public:
                 std::vector<float> A(static_cast<size_t>(M) * eff_r, 0.0f);
                 std::vector<float> B(static_cast<size_t>(eff_r) * N, 0.0f);
                 uint64_t st = 0x464C4F5100000001ULL ^ static_cast<uint64_t>(l * 0x9E3779B97F4A7C15ULL);
-                // Initialize B with random Gaussian rows, do 2 power iterations of alternating least squares
+                // Initialize B with random Gaussian rows, do 3 power iterations of alternating least squares
                 for (float& v : B) {
                     const uint64_t rv = simd::splitmix64_next(st);
                     v = (static_cast<int64_t>(rv >> 11) * (1.0f / static_cast<float>(1ULL << 52))) - 1.0f;
                 }
-                for (int it = 0; it < 2; ++it) {
+                for (int it = 0; it < 3; ++it) {
                     // Orthonormalize B rows
                     for (uint16_t k = 0u; k < eff_r; ++k) {
                         float* bk = B.data() + static_cast<size_t>(k) * N;
                         for (uint16_t j = 0u; j < k; ++j) {
                             const float* bj = B.data() + static_cast<size_t>(j) * N;
                             const float d = simd::dot_f32_avx2(bk, bj, N);
-                            for (uint32_t c = 0u; c < N; ++c) bk[c] -= d * bj[c];
+                            floquet_detail::floq_axpy_avx2(bk, bj, -d, N);
                         }
                         const float nrm = std::sqrt(std::max(1e-18f, simd::dot_f32_avx2(bk, bk, N)));
-                        for (uint32_t c = 0u; c < N; ++c) bk[c] /= nrm;
+                        floquet_detail::floq_scale_avx2(bk, 1.0f / nrm, N);
                     }
                     // A = R_mat * B^T
-                    for (uint32_t r = 0u; r < M; ++r) {
-                        const float* rr = R_mat.data() + static_cast<size_t>(r) * N;
-                        for (uint16_t k = 0u; k < eff_r; ++k) {
-                            A[static_cast<size_t>(r) * eff_r + k] =
-                                simd::dot_f32_avx2(rr, B.data() + static_cast<size_t>(k) * N, N);
+                    if (M >= 128u && kernels::CCXThreadPool::global().num_threads() > 1u) {
+                        kernels::CCXThreadPool::global().parallel_for(
+                            static_cast<size_t>(M),
+                            [&](size_t r_begin, size_t r_end, size_t /*tid*/) {
+                                for (size_t r = r_begin; r < r_end; ++r) {
+                                    const float* rr = R_mat.data() + r * N;
+                                    for (uint16_t k = 0u; k < eff_r; ++k) {
+                                        A[r * eff_r + k] =
+                                            simd::dot_f32_avx2(rr, B.data() + static_cast<size_t>(k) * N, N);
+                                    }
+                                }
+                            });
+                    } else {
+                        for (uint32_t r = 0u; r < M; ++r) {
+                            const float* rr = R_mat.data() + static_cast<size_t>(r) * N;
+                            for (uint16_t k = 0u; k < eff_r; ++k) {
+                                A[static_cast<size_t>(r) * eff_r + k] =
+                                    simd::dot_f32_avx2(rr, B.data() + static_cast<size_t>(k) * N, N);
+                            }
                         }
                     }
-                    if (it == 0) {
+                    if (it < 2) {
                         // Orthonormalize A columns and update B = A^T * R_mat
                         for (uint16_t k = 0u; k < eff_r; ++k) {
                             for (uint16_t j = 0u; j < k; ++j) {
@@ -208,9 +289,25 @@ public:
                             for (uint16_t k = 0u; k < eff_r; ++k) {
                                 const float ark = A[static_cast<size_t>(r) * eff_r + k];
                                 float* bk = B.data() + static_cast<size_t>(k) * N;
-                                for (uint32_t c = 0u; c < N; ++c) bk[c] += ark * rr[c];
+                                floquet_detail::floq_axpy_avx2(bk, rr, ark, N);
                             }
                         }
+                    }
+                }
+                // AM-GM Singular-Value Equilibration: equalize column norms of A and row norms of B
+                for (uint16_t k = 0u; k < eff_r; ++k) {
+                    float na2 = 0.0f;
+                    for (uint32_t r = 0u; r < M; ++r) {
+                        const float a_rk = A[static_cast<size_t>(r) * eff_r + k];
+                        na2 += a_rk * a_rk;
+                    }
+                    const float na = std::sqrt(na2);
+                    float* bk = B.data() + static_cast<size_t>(k) * N;
+                    const float nb = std::sqrt(std::max(0.0f, simd::dot_f32_avx2(bk, bk, N)));
+                    if (na > 1e-12f && nb > 1e-12f) {
+                        const float g = std::sqrt(nb / na);
+                        for (uint32_t r = 0u; r < M; ++r) A[static_cast<size_t>(r) * eff_r + k] *= g;
+                        floquet_detail::floq_scale_avx2(bk, 1.0f / g, N);
                     }
                 }
                 float max_a = 0.0f, max_b = 0.0f;

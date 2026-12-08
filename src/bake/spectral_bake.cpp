@@ -26,6 +26,7 @@
 #endif
 
 #include "spectral/engine/hf_config_parser.hpp"
+#include "spectral/hardware_topology.hpp"
 #include "spectral/io/sstr_archive.hpp"
 #include "spectral/io/sstr_container.hpp"
 #include "spectral/ops/spectral_moe_op.hpp"
@@ -235,7 +236,19 @@ int run_standalone_audit(const std::string& audit_raw, const std::string& audit_
                          bool ks3_baselines, uint32_t test_tokens, uint32_t stream_rows, bool verbose) {
     spectral::io::SstrContainerReader reader;
     spectral::tesseract::QuarantineReceipt q{};
-    if (spectral::io::SstrContainerReader::open(audit_sstr, reader, q, true) && !reader.is_legacy_str2()) {
+    const bool opened_v2 = spectral::io::SstrContainerReader::open(audit_sstr, reader, q, true);
+    if (audit_raw.empty()) {
+        if (!opened_v2 || reader.is_legacy_str2()) {
+            std::cerr << "ERROR: Standalone .sstr CRC32C/Merkle integrity audit FAILED for '" << audit_sstr
+                      << "' (reason=" << static_cast<int>(q.reason) << ")\n";
+            return 1;
+        }
+        std::cout << "=== Spectral-Stream-CPP v12.0 Standalone .sstr Integrity Audit ===\n"
+                  << "  Archive               : " << audit_sstr << "\n"
+                  << "  Integrity (CRC+Merkle): PASS (entries=" << reader.entries().size() << ")\n";
+        return 0;
+    }
+    if (opened_v2 && !reader.is_legacy_str2()) {
         spectral::io::MultiShardSafetensorsIndex index;
         index.open(audit_raw);
         spectral::io::RefWeightProviderFn ref_fn =
@@ -264,7 +277,10 @@ int run_standalone_audit(const std::string& audit_raw, const std::string& audit_
             };
         spectral::io::AuditConfig acfg{};
         acfg.compute_ks3_baselines = ks3_baselines;
-        acfg.streaming_chunk_rows  = std::max<uint32_t>(256u, stream_rows);
+        const uint32_t eff_stream_rows = (stream_rows == 0u)
+            ? spectral::HardwareTopology::cached().derive_tuning().baker_stream_rows
+            : stream_rows;
+        acfg.streaming_chunk_rows  = std::max<uint32_t>(256u, eff_stream_rows);
         const auto rep = spectral::io::HonestAuditor::audit_archive(
             reader, ref_fn, row_slice_fn, oos_fn,
             spectral::io::CodecRegistry::make_honest_auditor_decoder(), acfg);
@@ -473,7 +489,7 @@ int main(int argc, char** argv) {
     std::string loop_out_path;
     uint64_t loop_budget_mb = 0ULL;
     uint32_t loop_max = 3u;
-    bool enable_onq_heal = false;
+    bool enable_onq_heal = true;
 
     // Backward-compatible legacy flags
     std::string quality = "fast";
@@ -498,6 +514,8 @@ int main(int argc, char** argv) {
         else if (a == "--audit") {
             if (i + 2 < argc && !is_flag_arg(argv[i + 1]) && !is_flag_arg(argv[i + 2])) {
                 audit_raw = argv[++i];
+                audit_sstr = argv[++i];
+            } else if (i + 1 < argc && !is_flag_arg(argv[i + 1])) {
                 audit_sstr = argv[++i];
             } else {
                 run_post_audit = true;
@@ -544,6 +562,7 @@ int main(int argc, char** argv) {
         else if (a == "--loop-budget-mb" && i + 1 < argc) loop_budget_mb = std::stoull(argv[++i]);
         else if (a == "--loop-max" && i + 1 < argc) loop_max = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (a == "--onq-heal") enable_onq_heal = true;
+        else if (a == "--no-onq-heal") enable_onq_heal = false;
         else if (a == "--config" && i + 1 < argc) config_path = argv[++i];
         else if ((a == "--out" || a == "--output") && i + 1 < argc) out_path = argv[++i];
         else if (a == "--mode" && i + 1 < argc) mode = argv[++i];
@@ -571,7 +590,7 @@ int main(int argc, char** argv) {
         return run_profile_shard(in_path, layer_filter);
     }
 
-    if (!audit_raw.empty() && !audit_sstr.empty()) {
+    if (!audit_sstr.empty()) {
         return run_standalone_audit(audit_raw, audit_sstr, ks3_baselines, test_tokens, stream_rows, verbose);
     }
 
@@ -789,6 +808,7 @@ int main(int argc, char** argv) {
             bcfg.vram_budget_mb          = vram_budget_mb;
             bcfg.quality_driven          = quality_driven;
             bcfg.quant_solver            = quant_solver;
+            bcfg.enable_onq_alpha_heal   = enable_onq_heal;
             bcfg.enable_floquet_crystal  = enable_floquet_crystal;
             bcfg.enable_mera_moe         = enable_mera_moe;
             bcfg.enable_superposition_moe = enable_superposition_moe;
@@ -853,6 +873,12 @@ int main(int argc, char** argv) {
                 if (a.routed_moe_zipf_weighted && a.bucket_routed_moe.count > 0u) {
                     std::cout << "  MoE Zipf   : Zipf_OOS_cos=" << std::setprecision(4)
                               << a.bucket_routed_moe.mean_oos_cos() << "\n";
+                }
+                if (!a.integrity_ok || a.decode_failures > 0u || !a.zero_pruning_verified) {
+                    std::cerr << "ERROR: Post-bake HonestAudit FAILED (integrity=" << (a.integrity_ok ? "PASS" : "FAIL")
+                              << ", decode_failures=" << a.decode_failures
+                              << ", zero_pruning=" << (a.zero_pruning_verified ? "PASS" : "FAIL") << ")\n";
+                    return 1;
                 }
             }
             if (enable_onq_heal) {

@@ -1587,6 +1587,24 @@ public:
         return has_loop_adapter() ? &loop_adapter_ : nullptr;
     }
 
+    // ---- Zero-Alloc Symplectic-Monotone Consistency DEQ Bridge (SM-CDEQ) ----
+
+    bool attach_sm_cdeq_bridge(physics::SmCdeqLoopOp op) {
+        const uint32_t D = static_cast<uint32_t>(cfg_.hidden_size);
+        if (op.header.hidden_dim != D || op.header.rank == 0u) return false;
+        sm_cdeq_bridge_ = std::move(op);
+        const uint32_t r = static_cast<uint32_t>(sm_cdeq_bridge_.header.rank);
+        sm_cdeq_ws_.reserve(
+            D, r,
+            static_cast<uint32_t>(sm_cdeq_bridge_.header.num_blocks) + 2u,
+            std::max<uint32_t>(4u, static_cast<uint32_t>(sm_cdeq_bridge_.header.aa_depth) + 1u));
+        sm_cdeq_tmp_.assign(D, 0.0f);
+        has_sm_cdeq_bridge_ = true;
+        return true;
+    }
+
+    bool has_sm_cdeq_bridge() const noexcept { return has_sm_cdeq_bridge_; }
+
     // ---- Accessors (Backward-Compatible + v12.0) ----
 
     const FullModelConfig& config() const noexcept { return cfg_; }
@@ -4248,6 +4266,23 @@ private:
         arena_.rewind(saved_mark);
     }
 
+    void apply_sm_cdeq_bridge_zero_alloc(float* h, size_t D) noexcept {
+        if (!has_sm_cdeq_bridge_ || sm_cdeq_tmp_.size() != D) return;
+        sm_cdeq_bridge_.forward_zero_alloc_avx2(h, sm_cdeq_tmp_.data(), sm_cdeq_ws_, nullptr);
+        const float* tmp = sm_cdeq_tmp_.data();
+        const __m256 v_keep = _mm256_set1_ps(0.85f);
+        const __m256 v_add  = _mm256_set1_ps(0.15f);
+        size_t d = 0u;
+        for (; d + 8u <= D; d += 8u) {
+            const __m256 vh = _mm256_loadu_ps(h + d);
+            const __m256 vt = _mm256_loadu_ps(tmp + d);
+            _mm256_storeu_ps(h + d, _mm256_fmadd_ps(v_add, vt, _mm256_mul_ps(v_keep, vh)));
+        }
+        for (; d < D; ++d) {
+            h[d] = 0.85f * h[d] + 0.15f * tmp[d];
+        }
+    }
+
     // Core ZERO-ALLOC forward pass (shared by forward_token and forward_token_zero_alloc)
     void forward_token_impl(uint32_t token_id, size_t pos, float* logits_out) noexcept {
         // NASA SWE-219 FDIR watchdog check: isolate faulted Vulkan GPU and seamlessly finish on CPU AVX2
@@ -4322,6 +4357,9 @@ private:
                     layer_in_buf, delta_buf, rope_cfg, cos32, sin32);
             }
             last_token_loops_executed_ = 1u;
+
+            // Optional zero-alloc SM-CDEQ symplectic-monotone latent refinement before final RMSNorm / lm_head
+            apply_sm_cdeq_bridge_zero_alloc(h, D);
 
             // SWE-219 FDIR finite-value check on final residual stream
             bool non_finite = false;
@@ -4745,6 +4783,9 @@ private:
                 layer_in_buf, delta_buf, rope_cfg, cos32, sin32);
         }
 
+        // Optional zero-alloc SM-CDEQ symplectic-monotone latent refinement before final RMSNorm / lm_head
+        apply_sm_cdeq_bridge_zero_alloc(h, D);
+
         // SWE-219 FDIR finite-value check on final residual stream
         bool non_finite = false;
         for (size_t i = 0; i < D; ++i) {
@@ -4936,6 +4977,12 @@ private:
     float    loop_cd_alpha_override_    = -1.0f;
     uint32_t last_token_loops_executed_ = 1u;
     uint64_t total_loop_early_exits_    = 0ULL;
+
+    // Zero-Alloc SM-CDEQ Symplectic-Monotone Bridge State
+    physics::SmCdeqLoopOp   sm_cdeq_bridge_{};
+    physics::SmCdeqWorkspace sm_cdeq_ws_{};
+    std::vector<float>      sm_cdeq_tmp_;
+    bool                    has_sm_cdeq_bridge_ = false;
 
     // Unified v12/Legacy Container Reader & legacy codec containers (v6..v11 tests)
     std::unique_ptr<io::SstrContainerReader> container_;

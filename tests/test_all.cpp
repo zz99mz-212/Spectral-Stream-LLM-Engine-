@@ -100,6 +100,7 @@
 #include "spectral/physics/symplectic_floquet_template.hpp"
 #include "spectral/physics/quantum_tunnel_quantizer.hpp"
 #include "spectral/ops/zvocab_op.hpp"
+#include "spectral/hardware_topology.hpp"
 
 static std::atomic<bool>     g_track_allocs{false};
 static std::atomic<uint64_t> g_alloc_count{0};
@@ -7545,6 +7546,12 @@ int main() {
         float mera_diff = 0.0f;
         for (uint32_t i = 0u; i < m_M; ++i) mera_diff = std::max(mera_diff, std::abs(y_orig[i] - y_dec[i]));
 
+        // Fail-closed 1-bit flip CRC32C tamper rejection on mera_wire
+        auto mera_bad = mera_wire;
+        mera_bad[mera_bad.size() / 2u] ^= 0x01u;
+        ops::MeraMoePoolOp mera_tamper{};
+        const bool mera_crc_rej = !mera_tamper.deserialize(mera_bad.data(), mera_bad.size());
+
         // QuantumMera4SiteQ2 + Cayley SO(4) orthogonality < 1e-6
         const auto qm4 = physics::compress_quantum_mera_4site_q2(mera_exps[0].data(), 4u, 8u, 4u, 8u, 4u, 10.0);
         std::vector<double> skew4 = {0.0, 0.3, -0.5, 0.2,  -0.3, 0.0, 0.4, -0.1,  0.5, -0.4, 0.0, 0.6,  -0.2, 0.1, -0.6, 0.0};
@@ -7557,7 +7564,7 @@ int main() {
                 ortho_err = std::max(ortho_err, std::abs(dot - (i == j ? 1.0 : 0.0)));
             }
         }
-        const bool mera_ok = mera_rt_ok && (mera_diff < 1e-5f) && (!qm4.gated_out) && (ortho_err < 1e-6);
+        const bool mera_ok = mera_rt_ok && (mera_diff < 1e-5f) && mera_crc_rej && (!qm4.gated_out) && (ortho_err < 1e-6);
 
         // 146b. SYMPL_FLOQUET_V15: SymplecticFloquetBank fit -> serialize -> deserialize -> gemv_layer_avx2 + CRC32C tamper reject
         auto flq_bank = physics::SymplecticFloquetBank::fit(mera_ptrs, m_M, m_N, 2u, 8u, nullptr, 0u, 32768u);
@@ -7822,6 +7829,10 @@ int main() {
         const std::string p_t1   = "/tmp/test_152_tamper_bpw.json";
         const std::string p_t2   = "/tmp/test_152_tamper_mult.json";
         const std::string p_t3   = "/tmp/test_152_tamper_codec.json";
+        const std::string p_t4   = "/tmp/test_152_empty_policy.json";
+        const std::string p_t5   = "/tmp/test_152_sha65.json";
+        const std::string p_t6   = "/tmp/test_152_schema_v1.json";
+        const std::string p_t7   = "/tmp/test_152_tamper_role_mult.json";
         const bool exp_ok = eval::export_gan_prior_json(cert, p_orig);
 
         std::string orig_js;
@@ -7831,6 +7842,11 @@ int main() {
             oss << ifs.rdbuf();
             orig_js = oss.str();
         }
+
+        auto write_raw = [](const std::string& dst, const std::string& body) {
+            std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
+            ofs << body;
+        };
 
         auto write_tampered = [&](const std::string& dst, const std::string& key, const std::string& replacement) {
             std::string js = orig_js;
@@ -7842,27 +7858,113 @@ int main() {
                     js.replace(colon + 1u, comma - colon - 1u, " " + replacement);
                 }
             }
-            std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
-            ofs << js;
+            write_raw(dst, js);
         };
 
         write_tampered(p_t1, "\"target_bpw\"", "9.99999");
         write_tampered(p_t2, "\"bpw_prior_multiplier\"", "2.4999");
         write_tampered(p_t3, "\"recommended_codec\"", "\"FAKE\"");
 
-        ops::KgPriorV2Certificate c_ok{}, c_t1{}, c_t2{}, c_t3{};
+        // Adversarial 1: empty "gan_policy_v2": []
+        bool mut_t4 = false;
+        {
+            std::string js = orig_js;
+            const size_t pos = js.find("\"gan_policy_v2\"");
+            if (pos != std::string::npos) {
+                const size_t lb = js.find('[', pos);
+                if (lb != std::string::npos) {
+                    int depth = 0;
+                    bool in_str = false;
+                    size_t rb = std::string::npos;
+                    for (size_t i = lb; i < js.size(); ++i) {
+                        const char ch = js[i];
+                        if (in_str) {
+                            if (ch == '\\' && i + 1u < js.size()) { ++i; }
+                            else if (ch == '"') { in_str = false; }
+                        } else if (ch == '"') {
+                            in_str = true;
+                        } else if (ch == '[') {
+                            ++depth;
+                        } else if (ch == ']') {
+                            if (--depth == 0) { rb = i; break; }
+                        }
+                    }
+                    if (rb != std::string::npos) {
+                        js.replace(lb, rb - lb + 1u, "[]");
+                        mut_t4 = (js != orig_js);
+                    }
+                }
+            }
+            write_raw(p_t4, js);
+        }
+
+        // Adversarial 2: 65-char hex certificate_sha256 (append 'a' to the 64-char hash)
+        bool mut_t5 = false;
+        {
+            std::string js = orig_js;
+            size_t pos = js.find("\"certificate_sha256\"");
+            if (pos == std::string::npos) pos = js.find("\"certificate_sha256_hex\"");
+            if (pos != std::string::npos) {
+                const size_t colon = js.find(':', pos);
+                const size_t q1 = (colon != std::string::npos) ? js.find('"', colon + 1u) : std::string::npos;
+                const size_t q2 = (q1 != std::string::npos) ? js.find('"', q1 + 1u) : std::string::npos;
+                if (q2 != std::string::npos) {
+                    js.insert(q2, 1u, 'a');
+                    mut_t5 = (js != orig_js);
+                }
+            }
+            write_raw(p_t5, js);
+        }
+
+        // Adversarial 3: "schema_version": 1
+        write_tampered(p_t6, "\"schema_version\"", "1");
+
+        // Adversarial 4: single-field tampered role_multipliers (without touching gan_policy_v2)
+        bool mut_t7 = false;
+        {
+            std::string js = orig_js;
+            const size_t pos = js.find("\"role_multipliers\"");
+            if (pos != std::string::npos) {
+                const size_t lb = js.find('{', pos);
+                const size_t rb = (lb != std::string::npos) ? js.find('}', lb + 1u) : std::string::npos;
+                if (lb != std::string::npos && rb != std::string::npos) {
+                    const size_t colon = js.find(':', lb + 1u);
+                    if (colon != std::string::npos && colon < rb) {
+                        const size_t end_val = js.find_first_of(",}", colon + 1u);
+                        if (end_val != std::string::npos && end_val <= rb) {
+                            js.replace(colon + 1u, end_val - colon - 1u, " 2.4999");
+                            mut_t7 = (js != orig_js);
+                        }
+                    } else {
+                        js.insert(lb + 1u, "\"__tamper_role__\": 2.4999");
+                        mut_t7 = (js != orig_js);
+                    }
+                }
+            }
+            write_raw(p_t7, js);
+        }
+
+        ops::KgPriorV2Certificate c_ok{}, c_t1{}, c_t2{}, c_t3{}, c_t4{}, c_t5{}, c_t6{}, c_t7{};
         const bool ok_orig = exp_ok && ops::load_kg_prior_v2(p_orig, c_ok, cert.model_type);
         const bool rej_t1  = !ops::load_kg_prior_v2(p_t1, c_t1, cert.model_type);
         const bool rej_t2  = !ops::load_kg_prior_v2(p_t2, c_t2, cert.model_type);
         const bool rej_t3  = !ops::load_kg_prior_v2(p_t3, c_t3, cert.model_type);
+        const bool rej_t4  = mut_t4 && !ops::load_kg_prior_v2(p_t4, c_t4, cert.model_type);
+        const bool rej_t5  = mut_t5 && !ops::load_kg_prior_v2(p_t5, c_t5, cert.model_type);
+        const bool rej_t6  = !ops::load_kg_prior_v2(p_t6, c_t6, cert.model_type);
+        const bool rej_t7  = mut_t7 && !ops::load_kg_prior_v2(p_t7, c_t7, cert.model_type);
 
         std::remove(p_orig.c_str());
         std::remove(p_t1.c_str());
         std::remove(p_t2.c_str());
         std::remove(p_t3.c_str());
+        std::remove(p_t4.c_str());
+        std::remove(p_t5.c_str());
+        std::remove(p_t6.c_str());
+        std::remove(p_t7.c_str());
 
-        CHECK(ok_orig && rej_t1 && rej_t2 && rej_t3,
-              "152. Anti-Smokescreen: kg_prior.json v2 Real SHA-256 Single-Field Tamper Rejection (target_bpw, multiplier, codec)");
+        CHECK(ok_orig && rej_t1 && rej_t2 && rej_t3 && rej_t4 && rej_t5 && rej_t6 && rej_t7,
+              "152. Anti-Smokescreen: kg_prior.json v2 Real SHA-256 Single-Field & Adversarial Tamper Rejection (target_bpw, multiplier, codec, empty gan_policy_v2, 65-char sha256, schema_version=1, role_multipliers)");
     }
 
     // =========================================================================
@@ -7992,6 +8094,132 @@ int main() {
               "155. Anti-Smokescreen: Adversarial Engine 9 Go/No-Go Blocking (64 MiB -> NO_GO_WASTED_RUN) & Real WGAN-GP/R1 > 0");
     }
 
-    std::cout << "\nSummary: " << (g_failures == 0 ? "ALL 155 TEST SUITES PASSED" : std::to_string(g_failures) + " FAILED") << "\n";
+    // =========================================================================
+    // 156. v24.0 Live HardwareTopology Auto-Tuning (Differential 12GiB/64GiB/X3D),
+    //      Zero-Alloc AVX2 SmCdeqLoopOp Parity + Strong Monotonicity & FullModelRunner Bridge (0 allocs)
+    // =========================================================================
+    {
+        const spectral::HardwareTopology hw_live = spectral::HardwareTopology::detect();
+        const bool live_ok = (hw_live.l1d_bytes > 0ULL) &&
+                             (hw_live.l2_bytes > 0ULL) &&
+                             (hw_live.l3_per_ccx_bytes > 0ULL) &&
+                             (hw_live.ram_total_bytes > 0ULL) &&
+                             (hw_live.physical_cores > 0u);
+
+        spectral::HardwareTopology hw_small{};
+        hw_small.l1d_bytes        = 32ULL * 1024ULL;
+        hw_small.l2_bytes         = 256ULL * 1024ULL;
+        hw_small.l3_per_ccx_bytes = 4ULL * 1024ULL * 1024ULL;
+        hw_small.ram_total_bytes  = 12ULL * 1024ULL * 1024ULL * 1024ULL;
+        hw_small.physical_cores   = 4u;
+
+        spectral::HardwareTopology hw_zen{};
+        hw_zen.l1d_bytes          = 32ULL * 1024ULL;
+        hw_zen.l2_bytes           = 512ULL * 1024ULL;
+        hw_zen.l3_per_ccx_bytes   = 8ULL * 1024ULL * 1024ULL;
+        hw_zen.ram_total_bytes    = 64ULL * 1024ULL * 1024ULL * 1024ULL;
+        hw_zen.physical_cores     = 8u;
+
+        spectral::HardwareTopology hw_x3d{};
+        hw_x3d.l1d_bytes          = 48ULL * 1024ULL;
+        hw_x3d.l2_bytes           = 1024ULL * 1024ULL;
+        hw_x3d.l3_per_ccx_bytes   = 96ULL * 1024ULL * 1024ULL;
+        hw_x3d.ram_total_bytes    = 128ULL * 1024ULL * 1024ULL * 1024ULL;
+        hw_x3d.physical_cores     = 16u;
+
+        const auto t_small = hw_small.derive_tuning();
+        const auto t_zen   = hw_zen.derive_tuning();
+        const auto t_x3d   = hw_x3d.derive_tuning();
+
+        const bool diff_hw_ok =
+            (t_small.baker_stream_rows < t_zen.baker_stream_rows) &&
+            (t_small.engram_dram_budget_bytes < t_zen.engram_dram_budget_bytes) &&
+            (t_zen.engram_dram_budget_bytes <= t_x3d.engram_dram_budget_bytes) &&
+            (t_small.loop_l3_max_rank(5120u) < t_x3d.loop_l3_max_rank(5120u)) &&
+            (t_small.avx2_gemv_tile_rows < t_x3d.avx2_gemv_tile_rows);
+
+        constexpr uint32_t D156 = 64u;
+        auto op = physics::SmCdeqLoopOp::init_hardware_tuned(D156, hw_zen, 156001ULL);
+        physics::SmCdeqWorkspace ws{};
+        ws.reserve(
+            D156,
+            static_cast<uint32_t>(op.header.rank),
+            static_cast<uint32_t>(op.header.num_blocks) + 2u,
+            std::max<uint32_t>(4u, static_cast<uint32_t>(op.header.aa_depth) + 1u));
+
+        std::vector<float> x156(D156, 0.0f);
+        for (uint32_t i = 0u; i < D156; ++i) {
+            x156[i] = 0.25f * std::sin(0.37f * static_cast<float>(i + 1u)) +
+                      0.15f * std::cos(0.71f * static_cast<float>(i));
+        }
+
+        const double mono_margin = op.measure_monotone_margin(x156.data());
+        const bool mono_ok = std::isfinite(mono_margin) &&
+                             (mono_margin >= static_cast<double>(op.header.m_strong) - 1e-4);
+
+        std::vector<float> y_ref(D156, 0.0f);
+        std::vector<float> y_za(D156, 0.0f);
+        op.forward(x156.data(), y_ref.data());
+
+        g_alloc_count.store(0u, std::memory_order_relaxed);
+        g_track_allocs.store(true, std::memory_order_release);
+        op.forward_zero_alloc_avx2(x156.data(), y_za.data(), ws);
+        g_track_allocs.store(false, std::memory_order_release);
+        const uint64_t op_za_allocs = g_alloc_count.load(std::memory_order_relaxed);
+
+        float max_op_diff = 0.0f;
+        bool op_finite = true;
+        for (uint32_t i = 0u; i < D156; ++i) {
+            if (!std::isfinite(y_ref[i]) || !std::isfinite(y_za[i])) {
+                op_finite = false;
+                break;
+            }
+            max_op_diff = std::max(max_op_diff, std::abs(y_ref[i] - y_za[i]));
+        }
+        const bool op_parity_ok = op_finite && (max_op_diff < 1e-4f) && (op_za_allocs == 0u);
+
+        runtime::FullModelConfig fcfg156{};
+        fcfg156.num_layers    = 2u;
+        fcfg156.window_layers = 2u;
+        fcfg156.hidden_size   = D156;
+        fcfg156.num_experts   = 4u;
+        fcfg156.top_k         = 2u;
+        fcfg156.vocab_size    = 128u;
+        fcfg156.max_seq_len   = 32u;
+        runtime::FullModelRunner runner156(fcfg156);
+        std::vector<float> logits_before(fcfg156.vocab_size, 0.0f);
+        std::vector<float> logits_after(fcfg156.vocab_size, 0.0f);
+
+        runner156.forward_token_zero_alloc(5u, 0u, logits_before.data()); // warmup
+        runner156.reset_kv_state();
+        runner156.forward_token_zero_alloc(5u, 0u, logits_before.data());
+
+        const bool bridge_attached = runner156.attach_sm_cdeq_bridge(op);
+        const bool bridge_present  = runner156.has_sm_cdeq_bridge();
+
+        runner156.reset_kv_state();
+        g_alloc_count.store(0u, std::memory_order_relaxed);
+        g_track_allocs.store(true, std::memory_order_release);
+        runner156.forward_token_zero_alloc(5u, 0u, logits_after.data());
+        g_track_allocs.store(false, std::memory_order_release);
+        const uint64_t runner_za_allocs = g_alloc_count.load(std::memory_order_relaxed);
+
+        float max_logit_diff = 0.0f;
+        bool logits_finite = true;
+        for (size_t i = 0u; i < logits_before.size(); ++i) {
+            if (!std::isfinite(logits_before[i]) || !std::isfinite(logits_after[i])) {
+                logits_finite = false;
+                break;
+            }
+            max_logit_diff = std::max(max_logit_diff, std::abs(logits_after[i] - logits_before[i]));
+        }
+        const bool bridge_ok = bridge_attached && bridge_present && logits_finite &&
+                               (runner_za_allocs == 0u) && (max_logit_diff > 1e-5f);
+
+        CHECK(live_ok && diff_hw_ok && mono_ok && op_parity_ok && bridge_ok,
+              "156. v24.0 Live HardwareTopology Auto-Tuning (Differential 12GiB/64GiB/X3D), Zero-Alloc AVX2 SmCdeqLoopOp Parity + Strong Monotonicity & FullModelRunner Bridge (0 allocs)");
+    }
+
+    std::cout << "\nSummary: " << (g_failures == 0 ? "ALL 156 TEST SUITES PASSED" : std::to_string(g_failures) + " FAILED") << "\n";
     return g_failures == 0 ? 0 : 1;
 }

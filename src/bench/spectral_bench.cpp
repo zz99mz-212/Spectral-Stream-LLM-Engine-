@@ -933,6 +933,7 @@ void run_vulkan_parity_suite(std::mt19937& /*rng*/, VulkanParityReport& rep) {
 
 int main(int argc, char** argv) {
     std::string report_path = "BENCHMARK_REPORT.json";
+    bool report_explicit = false;
     bool verify_all = false;
     bool vulkan_parity = false;
     bool strict_vulkan = false;
@@ -940,6 +941,7 @@ int main(int argc, char** argv) {
         const std::string arg(argv[i]);
         if ((arg == "--out" || arg == "--json") && i + 1 < argc) {
             report_path = argv[++i];
+            report_explicit = true;
         } else if (arg == "--verify-all") {
             verify_all = true;
         } else if (arg == "--vulkan-parity") {
@@ -1511,7 +1513,12 @@ int main(int argc, char** argv) {
         : "SKIPPED_NO_VULKAN_GPU";
 
     std::ofstream jf(report_path);
-    if (jf) {
+    if (!jf) {
+        if (report_explicit) {
+            std::cerr << "[ERROR] Failed to open JSON report output path for writing: " << report_path << "\n";
+            return 1;
+        }
+    } else {
         jf << std::fixed << std::setprecision(3)
            << "{\n"
            << "  \"version\": \"v12.0\",\n"

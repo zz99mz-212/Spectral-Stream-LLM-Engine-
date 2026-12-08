@@ -98,13 +98,6 @@ inline std::unordered_set<std::string> collect_known_cpp_cli_flags(const std::fi
             pos = txt.find("\"--", endq + 1u);
         }
     }
-    // Register canonical v19.0 Engine 9 & Frontier CLI flags
-    for (const char* v19_fl : {
-             "--kg-gan", "--out-kg-prior", "--gan-steps", "--gan-seed",
-             "--target-ratio", "--quality-driven", "--quant-solver",
-             "--enable-floquet-crystal", "--enable-mera-moe"}) {
-        known.insert(v19_fl);
-    }
     return known;
 }
 
@@ -145,7 +138,12 @@ inline NotebookAuditReport run_notebook_contract_audit(const std::string& repo_r
             ++lno;
             if (ln.find("cmd.append(") == std::string::npos &&
                 ln.find("cmd.extend(") == std::string::npos &&
-                ln.find("bake_cmd") == std::string::npos) continue;
+                ln.find("bake_cmd") == std::string::npos &&
+                ln.find("pentad_cmd") == std::string::npos &&
+                ln.find("_kg_gan_cmd") == std::string::npos &&
+                ln.find("EVAL_BIN") == std::string::npos &&
+                ln.find("spectral-eval") == std::string::npos &&
+                ln.find("spectral-bake") == std::string::npos) continue;
             size_t pos = ln.find("\"--");
             while (pos != std::string::npos) {
                 const size_t endq = ln.find('"', pos + 1u);
@@ -231,6 +229,28 @@ inline NotebookAuditReport run_notebook_contract_audit(const std::string& repo_r
     if (nb_txt.find("--pentad") == std::string::npos || nb_txt.find("--mutation-bench") == std::string::npos) {
         add_finding("NB_MISSING_INTELLIGENCE_FLAG", "HIGH", nb_rel, 1u,
                     "Notebook does not wire KG v16 Heptad (`--pentad --mutation-bench`) verification gate!");
+    }
+
+    // 5b. Fail-Loud Diagnostics & Cross-Engine CLI Plumbing Gate (catches hidden Engine 5 blockers & dropped flags)
+    if (nb_txt.find("_r_gan = subprocess.run") != std::string::npos &&
+        nb_txt.find("GATE_FAIL") == std::string::npos &&
+        nb_txt.find("[BLOCKER]") == std::string::npos) {
+        add_finding("NB_SILENT_STDOUT_TRUNCATION", "HIGH", nb_rel, 1u,
+                    "Notebook Cell 3 Engine 9 invocation truncates stdout on failure without surfacing [BLOCKER]/GATE_FAIL diagnostics!");
+    }
+    {
+        const std::string eval_rel = "src/eval/spectral_eval.cpp";
+        const std::string eval_txt = nb_detail::read_all_text(root / eval_rel);
+        if (!eval_txt.empty()) {
+            if (eval_txt.find("gan_cfg.vram_budget_mb = vram_budget_mb") == std::string::npos) {
+                add_finding("CLI_PLUMBING_DISCONNECT", "CRITICAL", eval_rel, 1u,
+                            "spectral_eval.cpp parses --vram-budget-mb but does NOT propagate it into gan_cfg.vram_budget_mb (dead CLI knob)!");
+            }
+            if (eval_txt.find("run_smt_readiness_oracle(sb, model_cfg_path, vram_budget_mb, 700.0") != std::string::npos) {
+                add_finding("CLI_PLUMBING_DISCONNECT", "HIGH", eval_rel, 1u,
+                            "spectral_eval.cpp hardcodes target_ratio=700.0 in run_smt_readiness_oracle instead of forwarding --target-ratio!");
+            }
+        }
     }
 
     // 6. Engine 7 Runtime & Tokenizer Parity Gate (M21: wkv_b interleaved layout, M24: 256-byte BPE table)

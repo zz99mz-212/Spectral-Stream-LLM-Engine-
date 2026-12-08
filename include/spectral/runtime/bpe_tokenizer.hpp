@@ -483,7 +483,13 @@ public:
                             while (num_end < end_v && (json[num_end] == '-' || json[num_end] == '+' ||
                                    json[num_end] == '.' || json[num_end] == 'e' || json[num_end] == 'E' ||
                                    (json[num_end] >= '0' && json[num_end] <= '9'))) ++num_end;
-                            float sc = (num_end > p) ? std::stof(json.substr(p, num_end - p)) : -10.0f;
+                            float sc = -10.0f;
+                            if (num_end > p) {
+                                char* ep = nullptr;
+                                const std::string num_s = json.substr(p, num_end - p);
+                                const float parsed = std::strtof(num_s.c_str(), &ep);
+                                if (ep != num_s.c_str() && std::isfinite(parsed)) sc = parsed;
+                            }
                             p = num_end;
                             skip_ws(json, p);
                             if (p < end_v && json[p] == ']') ++p;
@@ -548,16 +554,20 @@ public:
                     size_t idp = sub.find("\"id\"");
                     size_t ctp = sub.find("\"content\"");
                     if (idp != std::string::npos && ctp != std::string::npos) {
-                        size_t q = sub.find(':', idp) + 1;
-                        skip_ws(sub, q);
-                        uint32_t id = 0;
-                        parse_uint(sub, q, id);
-                        size_t cq = sub.find(':', ctp) + 1;
-                        skip_ws(sub, cq);
-                        std::string content;
-                        if (parse_json_string(sub, cq, content) && !content.empty()) {
-                            add_token(content, id);
-                            special_tokens_.push_back({content, id});
+                        const size_t id_col = sub.find(':', idp);
+                        const size_t ct_col = sub.find(':', ctp);
+                        if (id_col != std::string::npos && ct_col != std::string::npos) {
+                            size_t q = id_col + 1;
+                            skip_ws(sub, q);
+                            uint32_t id = 0;
+                            parse_uint(sub, q, id);
+                            size_t cq = ct_col + 1;
+                            skip_ws(sub, cq);
+                            std::string content;
+                            if (parse_json_string(sub, cq, content) && !content.empty()) {
+                                add_token(content, id);
+                                special_tokens_.push_back({content, id});
+                            }
                         }
                     }
                     p = end + 1;

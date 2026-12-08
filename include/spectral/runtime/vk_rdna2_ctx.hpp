@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "../aligned_arena.hpp"
+#include "../hardware_topology.hpp"
 #include "../manifest.hpp"
 #include "../tesseract/canonical_hash.hpp"
 #include "../tesseract/receipts_and_authority.hpp"
@@ -658,6 +659,12 @@ class VkRdna2Context {
 public:
     static constexpr uint64_t kRx6600SafeVramBytes = spectral::RX6600_SAFE_VRAM_BYTES; // 7,680 MiB
     static constexpr uint64_t kFdirFenceTimeoutNs  = 500ULL * 1000ULL * 1000ULL;       // 500 ms FDIR watchdog
+
+    static uint64_t effective_vram_cap_bytes() noexcept {
+        return std::min<uint64_t>(
+            kRx6600SafeVramBytes,
+            static_cast<uint64_t>(spectral::HardwareTopology::cached().derive_tuning().vram_safe_cap_mib) * 1024ULL * 1024ULL);
+    }
 
     explicit VkRdna2Context(size_t dma_ring_slot_bytes = 4ULL * 1024ULL * 1024ULL)
         : dma_ring_(dma_ring_slot_bytes) {
@@ -1314,7 +1321,9 @@ public:
     bool alloc_slab_buffer(uint64_t requested_bytes, uint64_t alignment, bool prefer_mall_hot,
                            VramSlabAllocator::SubAlloc& out) {
         if (device_ == VK_NULL_HANDLE || is_device_lost()) return false;
-        const uint64_t free_budget = kRx6600SafeVramBytes - vram_allocated_bytes();
+        const uint64_t used = vram_allocated_bytes();
+        if (used >= kRx6600SafeVramBytes) return false;
+        const uint64_t free_budget = kRx6600SafeVramBytes - used;
         if (requested_bytes > free_budget) return false;
         return slab_alloc_.alloc_tracked(device_, phys_dev_, requested_bytes, alignment, prefer_mall_hot, out);
     }

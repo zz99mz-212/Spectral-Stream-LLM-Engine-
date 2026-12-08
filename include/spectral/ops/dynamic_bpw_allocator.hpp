@@ -567,8 +567,13 @@ inline DynamicBpwPlan solve_dynamic_bpw_allocation(
             for (size_t k = 0u; k < lm_head_indices.size(); ++k) {
                 const size_t idx = lm_head_indices[k];
                 auto& a = plan.allocations[idx];
-                a.target_bpw = std::clamp(2.0 * scale, 0.5, 2.0);
-                a.allocated_bytes = dynamic_bpw_detail::bytes_for_bpw(profiles[idx].num_elements(), a.target_bpw);
+                if (lm_cap == 0u) {
+                    a.target_bpw = 0.0;
+                    a.allocated_bytes = 0u;
+                } else {
+                    a.target_bpw = std::clamp(2.0 * scale, 0.5, 2.0);
+                    a.allocated_bytes = dynamic_bpw_detail::bytes_for_bpw(profiles[idx].num_elements(), a.target_bpw);
+                }
                 a.priority_weight = 5e4;
                 lm_used += a.allocated_bytes;
             }
@@ -686,14 +691,17 @@ inline DynamicBpwPlan solve_dynamic_bpw_allocation(
                      : (1.0 / static_cast<double>(M));
         }
 
-        // Minimum non-pruned expert floor: >= 64 B (header + minimal QAW1 slice), capped so M * floor <= vram_rem/4
+        // Minimum non-pruned expert floor: >= 64 B (header + minimal QAW1 slice), capped so M * floor <= vram_rem/4;
+        // when vram_rem == 0, keep 0 B so a 0 B VRAM budget is never overshot.
         const size_t ideal_min_bytes = std::max<size_t>(64u, dynamic_bpw_detail::bytes_for_bpw(min_elems, 0.01));
-        const size_t min_expert_bytes = (vram_rem >= M * 64u)
-                                      ? std::min(ideal_min_bytes, vram_rem / (M * 4u))
-                                      : ((M > 0u) ? std::max<size_t>(1u, vram_rem / M) : 64u);
+        const size_t min_expert_bytes = (vram_rem == 0u)
+                                      ? 0u
+                                      : ((vram_rem >= M * 64u)
+                                            ? std::min(ideal_min_bytes, vram_rem / (M * 4u))
+                                            : ((M > 0u) ? std::max<size_t>(1u, vram_rem / M) : 64u));
 
         const auto moe_budgets = solve_zipf_expert_budgets(
-            fro_norms, freqs, vram_rem, std::max<size_t>(1u, min_expert_bytes));
+            fro_norms, freqs, vram_rem, (vram_rem == 0u) ? 0u : std::max<size_t>(1u, min_expert_bytes));
 
         for (size_t k = 0u; k < M; ++k) {
             const size_t idx = moe_indices[k];
@@ -1280,6 +1288,20 @@ inline std::unordered_map<std::string, double> load_kg_prior_map(const std::stri
     return out;
 }
 
+inline const char* canonical_role_key(TensorClass tc) noexcept {
+    switch (tc) {
+        case TensorClass::ExactNorm:   return "exact_norms";
+        case TensorClass::RouterGate:  return "router_gate";
+        case TensorClass::EmbedTokens: return "embed_tokens";
+        case TensorClass::LmHead:      return "lm_head";
+        case TensorClass::DenseAttn:   return "dense_attn";
+        case TensorClass::SharedMlp:   return "shared_mlp";
+        case TensorClass::RoutedMoE:   return "routed_moe";
+        case TensorClass::Engram:      return "engram_slab";
+        default:                       return "";
+    }
+}
+
 // Apply optional KG structural sensitivity priors to DynamicTensorProfile::fisher_gain
 inline size_t apply_kg_prior_to_profiles(
     std::vector<DynamicTensorProfile>& profiles,
@@ -1293,6 +1315,16 @@ inline size_t apply_kg_prior_to_profiles(
             p.fisher_gain *= std::clamp(it->second, 0.5, 2.5);
             ++matched;
             continue;
+        }
+        // Match canonical role name (e.g. "dense_attn", "shared_mlp", "routed_moe", "lm_head", "embed_tokens")
+        const char* rkey = canonical_role_key(p.role);
+        if (rkey && rkey[0] != '\0') {
+            auto rit = kg_prior.find(rkey);
+            if (rit != kg_prior.end()) {
+                p.fisher_gain *= std::clamp(rit->second, 0.5, 2.5);
+                ++matched;
+                continue;
+            }
         }
         size_t best_len = 0u;
         double best_mult = 1.0;
@@ -2278,7 +2310,7 @@ inline bool parse_bool_field(const std::string& s, const std::string& key, bool&
 }
 
 inline bool is_valid_sha256_hex(const std::string& hex) noexcept {
-    if (hex.size() < 64u) return false;
+    if (hex.size() != 64u) return false;
     for (char ch : hex) {
         if (!std::isxdigit(static_cast<unsigned char>(ch))) return false;
     }
@@ -2358,6 +2390,7 @@ inline bool load_kg_prior_v2(
     }
 
     // Fail-closed gates
+    if (out.schema_version < 2u) return false;
     if (!out.certified_feasible) return false;
     if (!kg_prior_v2_detail::is_valid_sha256_hex(out.certificate_sha256)) return false;
     if (!expected_model_type.empty() && out.model_type != expected_model_type) return false;
@@ -2435,8 +2468,11 @@ inline bool load_kg_prior_v2(
     }
 
     // Real cryptographic SHA-256 verification over canonical certificate payload!
-    // Prevents silent tampering of target_bpw, bpw_prior_multiplier, recommended_codec, or moe_clusters_cap.
-    if (!out.gan_policy_v2.empty()) {
+    // Fail closed if gan_policy_v2 is empty (prevents SHA-256 bypass via empty array) or if any policy/multiplier field is tampered.
+    if (out.gan_policy_v2.empty()) {
+        return false;
+    }
+    {
         std::ostringstream can;
         can << std::fixed << std::setprecision(4)
             << "schema=" << out.schema_version
@@ -2446,7 +2482,26 @@ inline bool load_kg_prior_v2(
             can << "|" << rp.role << ":" << rp.recommended_codec
                 << ":" << std::setprecision(4) << rp.bpw_prior_multiplier
                 << ":" << std::setprecision(5) << rp.target_bpw
-                << ":" << rp.moe_clusters_cap << ":" << rp.floquet_period;
+                << ":" << rp.moe_clusters_cap << ":" << rp.floquet_period
+                << ":" << std::setprecision(4) << rp.zipf_hot_core_frac
+                << ":" << rp.whitener_min_coverage
+                << ":" << rp.oas_shrinkage_floor;
+            // Verify role_multipliers agrees with authenticated gan_policy_v2 row (closes unauthenticated tamper vector)
+            auto mit = out.role_multipliers.find(rp.role);
+            if (mit != out.role_multipliers.end()) {
+                const double clamped_pol = std::clamp(rp.bpw_prior_multiplier, 0.5, 2.5);
+                if (std::abs(mit->second - clamped_pol) > 2e-3) {
+                    return false;
+                }
+            }
+        }
+        // Reject any extra injected role_multipliers key not present in authenticated gan_policy_v2
+        for (const auto& kv : out.role_multipliers) {
+            bool found = false;
+            for (const auto& rp : out.gan_policy_v2) {
+                if (rp.role == kv.first) { found = true; break; }
+            }
+            if (!found) return false;
         }
         const std::string payload = can.str();
         tesseract::Sha256 h;

@@ -608,7 +608,8 @@ struct ModelBlueprint {
 
         // 3. FFN / MoE Experts (SwiGLU = 3 matrices: w1/gate, w3/up, w2/down)
         if (is_moe()) {
-            uint64_t one_expert = 3ULL * hidden_size * moe_intermediate_size;
+            const uint64_t eff_moe_inter = (moe_intermediate_size > 0ULL) ? moe_intermediate_size : intermediate_size;
+            uint64_t one_expert = 3ULL * hidden_size * eff_moe_inter;
             routed_expert_params = num_hidden_layers * n_routed_experts * one_expert;
             shared_expert_params = num_hidden_layers * n_shared_experts * one_expert
                                  + num_hidden_layers * (hidden_size * n_routed_experts);
@@ -681,11 +682,15 @@ struct ModelBlueprint {
 
         bp.vocab_size               = extract_u64(txt, "vocab_size", 32000);
         bp.hidden_size              = extract_u64(txt, "hidden_size", 4096);
-        bp.intermediate_size        = extract_u64(txt, "intermediate_size", bp.hidden_size * 4);
         bp.moe_intermediate_size    = extract_u64(txt, "moe_intermediate_size", 0);
+        // Real HF MoE checkpoints (e.g. DeepSeek-V4.1-Flash) often omit text_config.intermediate_size
+        // and only specify moe_intermediate_size; falling back to hidden_size*4 (20480) bloats shared_mlp by 8.9x!
+        const uint64_t inter_default = (bp.moe_intermediate_size > 0ULL)
+            ? bp.moe_intermediate_size : (bp.hidden_size * 4ULL);
+        bp.intermediate_size        = extract_u64(txt, "intermediate_size", inter_default);
         bp.num_hidden_layers        = extract_u64(txt, "num_hidden_layers", 32);
         bp.num_attention_heads      = extract_u64(txt, "num_attention_heads", 32);
-        bp.num_key_value_heads      = extract_u64(txt, "num_key_value_heads", 8);
+        bp.num_key_value_heads      = extract_u64(txt, "num_key_value_heads", bp.num_attention_heads);
         bp.head_dim                 = extract_u64(txt, "head_dim", bp.hidden_size / std::max<uint64_t>(1, bp.num_attention_heads));
         bp.q_lora_rank              = extract_u64(txt, "q_lora_rank", 0);
         bp.o_lora_rank              = extract_u64(txt, "o_lora_rank", 0);
@@ -695,7 +700,9 @@ struct ModelBlueprint {
         bp.rms_norm_eps             = static_cast<float>(extract_f64(txt, "rms_norm_eps", 1e-6));
         bp.swiglu_limit             = static_cast<float>(extract_f64(txt, "swiglu_limit", 0.0));
         bp.max_position_embeddings  = extract_u64(txt, "max_position_embeddings", 8192);
-        bp.n_routed_experts         = extract_u64(txt, "n_routed_experts", 0);
+        bp.n_routed_experts         = extract_u64(txt, "n_routed_experts",
+                                        extract_u64(txt, "num_local_experts",
+                                            extract_u64(txt, "num_experts", 0)));
         bp.n_shared_experts         = extract_u64(txt, "n_shared_experts", 0);
         bp.num_experts_per_tok      = extract_u64(txt, "num_experts_per_tok", 0);
         bp.scoring_func             = extract_str(txt, "scoring_func",

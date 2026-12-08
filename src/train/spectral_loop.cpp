@@ -36,6 +36,7 @@
 
 #include "../../benchmarks/micro_rd_harness/gguf_reader.hpp"
 #include "spectral/aligned_arena.hpp"
+#include "spectral/hardware_topology.hpp"
 #include "spectral/honest_metrics.hpp"
 #include "spectral/io/sstr_container.hpp"
 #include "spectral/kernels/avx2_primitives.hpp"
@@ -572,7 +573,9 @@ static int run_attach_sstr_mode(
     const uint8_t M_eff = (cli_branches > 0u)
         ? static_cast<uint8_t>(std::clamp<uint32_t>(cli_branches, 1u, 4u))
         : st0.recommended_branches;
-    const uint8_t P_eff = static_cast<uint8_t>(std::clamp<uint32_t>(cli_floquet_p, 1u, 4u));
+    const uint8_t P_eff = (cli_floquet_p > 0u)
+        ? static_cast<uint8_t>(std::clamp<uint32_t>(cli_floquet_p, 1u, 4u))
+        : st0.recommended_floquet_p;
     // Optional real-trajectory dataset ("USLATRJ1") for closed-form distillation + KS-L-COH gate
     UslaTrajectoryDataset traj{};
     bool has_calib_traj = false;
@@ -824,7 +827,7 @@ int main(int argc, char** argv) {
     uint32_t cli_hidden      = 0u;
     uint32_t cli_first_k     = 0u;
     uint32_t cli_branches    = 0u;
-    uint32_t cli_floquet_p   = 3u;
+    uint32_t cli_floquet_p   = 0u;
     bool     attach_mode     = false;
     bool     probe_mode      = false;
     bool     lks_gate_mode   = false;
@@ -845,7 +848,10 @@ int main(int argc, char** argv) {
         else if (arg == "--max-loops" && i + 1 < argc) max_loops = static_cast<uint32_t>(std::clamp(std::stoi(argv[++i]), 1, 8));
         else if (arg == "--branches" && i + 1 < argc) cli_branches = static_cast<uint32_t>(std::clamp(std::stoi(argv[++i]), 1, 4));
         else if (arg == "--floquet-period" && i + 1 < argc) cli_floquet_p = static_cast<uint32_t>(std::clamp(std::stoi(argv[++i]), 1, 4));
-        else if (arg == "--rank" && i + 1 < argc) lora_rank = static_cast<uint32_t>(std::clamp(std::stoi(argv[++i]), 16, 512));
+        else if (arg == "--rank" && i + 1 < argc) {
+            const int raw_r = std::stoi(argv[++i]);
+            lora_rank = (raw_r <= 0) ? 0u : static_cast<uint32_t>(std::clamp(raw_r, 16, 512));
+        }
         else if (arg == "--epochs" && i + 1 < argc) epochs = static_cast<uint32_t>(std::clamp(std::stoi(argv[++i]), 2, 200));
         else if (arg == "--layers" && i + 1 < argc) cli_layers = static_cast<uint32_t>(std::max(0, std::stoi(argv[++i])));
         else if (arg == "--hidden" && i + 1 < argc) cli_hidden = static_cast<uint32_t>(std::max(0, std::stoi(argv[++i])));
@@ -898,9 +904,15 @@ int main(int argc, char** argv) {
     const uint32_t D = ds.D;
     const uint32_t F = ds.F;
 
+    const auto& hw = spectral::HardwareTopology::cached();
+    if (lora_rank == 0u) {
+        lora_rank = physics::compute_hardware_tuned_loop_rank(D, hw);
+    }
+
     std::cout << "==========================================================================================\n"
               << "SPECTRAL-LOOP v12.0 — Universal Spectral Loop Adapter (USLA, Wire Magic \"SLOP\")\n"
               << "==========================================================================================\n"
+              << "  Hardware Topology  : " << hw.summary_line() << "\n"
               << "  Model            : " << (ds.is_real_gguf ? ("REAL " + gguf_path) : "Correlated 12L Proxy") << "\n"
               << "  Topology         : L=" << L << ", D=" << D << ", F=" << F
               << " | T_cal=" << ds.T_cal << " | Disjoint T_test=" << ds.T_test << "\n"
@@ -1144,5 +1156,5 @@ int main(int argc, char** argv) {
     const double tot_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_all).count();
     std::cout << "  Total Elapsed    : " << std::setprecision(2) << tot_sec << " s\n"
               << "==========================================================================================\n";
-    return 0;
+    return fit_rep.accepted ? 0 : 1;
 }

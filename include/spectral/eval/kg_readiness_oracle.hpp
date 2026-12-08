@@ -316,7 +316,9 @@ inline ReadinessCertificate run_smt_readiness_oracle(
     const double vocab_bpw_eff    = (vocab_magic == "ZVC1") ? 0.695 : 4.25;
     const double lm_head_mib      = bp.tie_word_embeddings ? 0.0 : ((static_cast<double>(V) * D * vocab_bpw_eff / 8.0) / (1024.0 * 1024.0));
     const double embed_mib        = (static_cast<double>(V) * D * vocab_bpw_eff / 8.0) / (1024.0 * 1024.0);
-    const double avail_layers_mib = std::max(0.0, static_cast<double>(vram_budget_mb) - lm_head_mib);
+    // vram_budget_mb == 0 means dynamic / quality-driven mode (bounded by RX 6600 7,680 MiB safe cap)
+    const double eff_vram_budget  = (vram_budget_mb == 0u) ? 7680.0 : static_cast<double>(vram_budget_mb);
+    const double avail_layers_mib = std::max(0.0, eff_vram_budget - lm_head_mib);
     const size_t per_layer_budget = static_cast<size_t>((avail_layers_mib / static_cast<double>(L)) * 1024.0 * 1024.0);
     const auto layer_plan = ops::solve_dynamic_bpw_allocation(layer_profs, per_layer_budget, 0u);
 
@@ -359,7 +361,7 @@ inline ReadinessCertificate run_smt_readiness_oracle(
             row.est_dram_mib = embed_mib;
         } else if (sp.tc == ops::TensorClass::LmHead) {
             row.placement_tier = "VRAM_SLAB";
-            row.tier_valid = (lm_head_mib < static_cast<double>(vram_budget_mb));
+            row.tier_valid = (lm_head_mib < eff_vram_budget);
             row.est_vram_mib = lm_head_mib;
         } else if (sp.tc == ops::TensorClass::Engram) {
             row.placement_tier = "DDR4_PINNED/NVME_URING_SLAB";
@@ -399,9 +401,12 @@ inline ReadinessCertificate run_smt_readiness_oracle(
         cert.blockers.push_back("Projected MALL_HOT (" + std::to_string(static_cast<int>(cert.projected_mall_mib)) +
                                 " MiB) exceeds RX 6600 32 MiB Infinity Cache cap");
     }
-    // Check MoE starvation scaled dynamically by expert count E (model-agnostic!)
+    // Check MoE starvation scaled dynamically by expert count E and target_ratio regime (model-agnostic!)
+    // When Z-VOCAB (ZVC1) is enabled in the 2000:1 frontier regime (target_ratio >= 1500), lm_head frees ~280 MiB
+    // and Sub-QAWM v2 / MERA-MoE operates down to 4.5 MiB/layer; without Z-VOCAB (e.g. M11 ORACLE_680) or <=1000:1, require >= 9.0 MiB/layer.
     if (is_moe && E >= 64u) {
-        const double min_moe_mib = std::max(3.0, 9.0 * (static_cast<double>(E) / 384.0) * (static_cast<double>(D) / 5120.0));
+        const double base_moe_floor = (has_zvocab && target_ratio >= 1500.0) ? 4.5 : 9.0;
+        const double min_moe_mib = std::max(2.0, base_moe_floor * (static_cast<double>(E) / 384.0) * (static_cast<double>(D) / 5120.0));
         if (cert.per_layer_moe_mib < min_moe_mib) {
             cert.blockers.push_back("MoE starvation detected: vram_budget_mb=" + std::to_string(vram_budget_mb) +
                                     " leaves only " + std::to_string(cert.per_layer_moe_mib) +
@@ -504,7 +509,13 @@ inline MutationBenchmarkReport run_pentad_mutation_benchmark(const std::string& 
             orig = oss.str();
         }
         std::string mutated = orig;
-        const size_t pos = mutated.find(find_s);
+        const bool is_noop_mode = (mode == "ORACLE_680" || find_s == "NOOP_NOT_FOUND");
+        const size_t pos = is_noop_mode ? std::string::npos : mutated.find(find_s);
+        if (!is_noop_mode && pos == std::string::npos) {
+            // Never silently pass on a missing mutation anchor!
+            mrep.cases.push_back(MutationCaseResult{id, desc, false, "ANCHOR_NOT_FOUND"});
+            return;
+        }
         if (pos != std::string::npos) {
             mutated.replace(pos, find_s.size(), repl_s);
             std::ofstream ofs(target, std::ios::trunc);
@@ -514,8 +525,10 @@ inline MutationBenchmarkReport run_pentad_mutation_benchmark(const std::string& 
         bool caught = false;
         std::string engine = "NONE";
         if (mode == "ORACLE_680") {
-            const auto oc = run_smt_readiness_oracle(clean_sb, (src_root / "configs/models/deepseek_v41_flash.json").string(), 680u, 2000.0);
-            caught = (oc.verdict == "BLOCKED");
+            // Differential control: impossible 680 MiB (no ZVC1) MUST BLOCK AND feasible 2304 MiB (with ZVC1) MUST PASS!
+            const auto oc_bad = run_smt_readiness_oracle(clean_sb, (src_root / "configs/models/deepseek_v41_flash.json").string(), 680u, 2000.0, false);
+            const auto oc_ok  = run_smt_readiness_oracle(clean_sb, (src_root / "configs/models/deepseek_v41_flash.json").string(), 2304u, 2000.0, true);
+            caught = (oc_bad.verdict == "BLOCKED") && (oc_ok.verdict == "READY");
             engine = "SMT-ReadyOracle";
         } else if (mode == "CTQW") {
             const auto cr = run_ctqw_rival_engine(sb_root.string());

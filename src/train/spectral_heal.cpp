@@ -30,6 +30,7 @@
 #include "spectral/finetune/spectral_optimizer_v5.hpp"
 #include "spectral/honest_metrics.hpp"
 #include "spectral/io/sstr_archive.hpp"
+#include "spectral/io/sstr_container.hpp"
 #include "spectral/kernels/ccx_threadpool.hpp"
 #include "spectral/manifest.hpp"
 #include "spectral/ops/spectral_linear_op.hpp"
@@ -196,16 +197,54 @@ static int run_real_sstr_heal(
         return 3;
     }
 
-    std::unique_ptr<io::SstrArchiveReader> reader;
-    try {
-        reader = std::make_unique<io::SstrArchiveReader>(sstr_path);
-    } catch (const std::exception& ex) {
-        std::cerr << "[ERROR] Failed to open .sstr archive '" << sstr_path << "': " << ex.what() << "\n";
-        return 4;
-    }
-    if (!reader->verify_all_crc32c()) {
-        std::cerr << "[ERROR] CRC32C verification failed for .sstr archive: " << sstr_path << "\n";
-        return 5;
+    // Support modern v12+ SSTRv012 archives via SstrContainerReader (with CRC32C+Merkle verification),
+    // falling back to legacy STR2 SstrArchiveReader for older archives.
+    std::vector<ops::QawLinearOp> qaw_ops;
+    uint32_t D_ref = 0u;
+    size_t total_archive_entries = 0u;
+
+    io::SstrContainerReader v2_reader;
+    tesseract::QuarantineReceipt q_rcpt{};
+    const bool opened_v2 = io::SstrContainerReader::open(sstr_path, v2_reader, q_rcpt, true);
+    if (opened_v2 && !v2_reader.is_legacy_str2()) {
+        total_archive_entries = v2_reader.entries().size();
+        for (const auto& e : v2_reader.entries()) {
+            if ((e.entry_flags & io::kEntryFlagMetadata) != 0u) continue;
+            if (static_cast<CompressionFormat>(e.format) == CompressionFormat::QAW_V12) {
+                const auto span = v2_reader.tensor_span(e);
+                ops::QawLinearOp op;
+                if (op.deserialize(span.data(), span.size(),
+                                   static_cast<uint64_t>(e.rows) * static_cast<uint64_t>(e.cols) * 2ULL)) {
+                    if (D_ref == 0u && op.header.rows == op.header.cols) D_ref = op.header.cols;
+                    qaw_ops.push_back(std::move(op));
+                    if (qaw_ops.size() >= 10u) break;
+                }
+            }
+        }
+    } else {
+        std::unique_ptr<io::SstrArchiveReader> reader;
+        try {
+            reader = std::make_unique<io::SstrArchiveReader>(sstr_path);
+        } catch (const std::exception& ex) {
+            std::cerr << "[ERROR] Failed to open .sstr archive '" << sstr_path << "': " << ex.what() << "\n";
+            return 4;
+        }
+        if (!reader->verify_all_crc32c()) {
+            std::cerr << "[ERROR] CRC32C verification failed for .sstr archive: " << sstr_path << "\n";
+            return 5;
+        }
+        total_archive_entries = reader->entries().size();
+        for (const auto& e : reader->entries()) {
+            if (e.codec == static_cast<uint8_t>(CompressionFormat::QAW_V12)) {
+                ops::QawLinearOp op;
+                if (op.deserialize(reader->tensor_data(e), static_cast<size_t>(e.payload_bytes),
+                                   static_cast<uint64_t>(e.rows) * static_cast<uint64_t>(e.cols) * 2ULL)) {
+                    if (D_ref == 0u && op.header.rows == op.header.cols) D_ref = op.header.cols;
+                    qaw_ops.push_back(std::move(op));
+                    if (qaw_ops.size() >= 10u) break;
+                }
+            }
+        }
     }
 
     // 6-View Contamination Scanner: verify zero digest overlap between train split (first 80%) and held-out eval split (last 20%)
@@ -214,20 +253,6 @@ static int run_real_sstr_heal(
     finetune::distill::SixViewContaminationScanner scanner;
     scanner.index_reference(calib_ids.data(), split);
     const uint64_t overlaps = scanner.count_overlaps(calib_ids.data() + split, n_tok - split);
-
-    // Collect compressed QAW1 operators directly from the archive (zero dense FP32 materialization!)
-    std::vector<ops::QawLinearOp> qaw_ops;
-    uint32_t D_ref = 0u;
-    for (const auto& e : reader->entries()) {
-        if (e.codec == static_cast<uint8_t>(CompressionFormat::QAW_V12)) {
-            ops::QawLinearOp op;
-            if (op.deserialize(reader->tensor_data(e), static_cast<size_t>(e.payload_bytes), static_cast<uint64_t>(e.rows) * static_cast<uint64_t>(e.cols) * 2ULL)) {
-                if (D_ref == 0u && op.header.rows == op.header.cols) D_ref = op.header.cols;
-                qaw_ops.push_back(std::move(op));
-                if (qaw_ops.size() >= 10u) break;
-            }
-        }
-    }
     if (qaw_ops.empty()) {
         std::cerr << "[ERROR] No QAW_V12 compressed operators found in .sstr archive: " << sstr_path << "\n";
         return 6;
@@ -270,7 +295,7 @@ static int run_real_sstr_heal(
         const uint32_t cols = qaw_ops[0].header.cols;
         const uint32_t rows = qaw_ops[0].header.rows;
         std::cout << "[spectral-heal] Loaded .sstr archive '" << sstr_path << "' ("
-                  << reader->entries().size() << " tensors, CRC32C OK, first QAW op "
+                  << total_archive_entries << " tensors, CRC32C OK, first QAW op "
                   << rows << "x" << cols << ", calib_tokens=" << calib_ids.size()
                   << ", 6-view overlaps=" << overlaps << ")\n";
         return 0;
@@ -309,7 +334,7 @@ static int run_real_sstr_heal(
 
     std::cout << "=== Spectral-Stream-CPP Phase 7: Real .sstr OnQ Healer (`spectral-heal`) ===\n"
               << std::fixed << std::setprecision(4)
-              << "  Archive         : " << sstr_path << " (" << reader->entries().size() << " tensors, CRC32C PASS)\n"
+              << "  Archive         : " << sstr_path << " (" << total_archive_entries << " tensors, CRC32C PASS)\n"
               << "  Calib Tokens    : " << calib_path << " (" << calib_ids.size() << " tokens, 64-tok micro-batch)\n"
               << "  Wire Size Audit : before=" << wire_before << " B, after=" << wire_after
               << " B, extra_bytes=" << receipt.extra_bytes_added << " B\n"

@@ -37,6 +37,7 @@
 
 #include "../aligned_arena.hpp"
 #include "../finetune/onq_alpha_healer.hpp"
+#include "../hardware_topology.hpp"
 #include "../honest_metrics.hpp"
 #include "../io/sstr_container.hpp"
 #include "../kernels/avx2_primitives.hpp"
@@ -4203,6 +4204,32 @@ struct SmCdeqForwardMetrics {
     bool   converged_1e4     = false;
 };
 
+struct SmCdeqWorkspace {
+    std::vector<float> az, b1z, b2z;
+    std::vector<float> z_cur, z_next, f_cur, u_agg;
+    std::vector<float> z_hist, g_hist, blocks_flat;
+    uint32_t cap_D = 0u, cap_r = 0u, cap_blocks = 0u, cap_hist = 0u;
+
+    void reserve(uint32_t D, uint32_t r, uint32_t max_blocks, uint32_t max_hist = 4u) {
+        const uint32_t eff_blocks = std::max<uint32_t>(2u, max_blocks);
+        const uint32_t eff_hist   = std::max<uint32_t>(2u, max_hist);
+        az.assign(r, 0.0f);
+        b1z.assign(r, 0.0f);
+        b2z.assign(r, 0.0f);
+        z_cur.assign(D, 0.0f);
+        z_next.assign(D, 0.0f);
+        f_cur.assign(D, 0.0f);
+        u_agg.assign(D, 0.0f);
+        z_hist.assign(static_cast<size_t>(eff_hist) * D, 0.0f);
+        g_hist.assign(static_cast<size_t>(eff_hist) * D, 0.0f);
+        blocks_flat.assign(static_cast<size_t>(eff_blocks) * D, 0.0f);
+        cap_D      = D;
+        cap_r      = r;
+        cap_blocks = eff_blocks;
+        cap_hist   = eff_hist;
+    }
+};
+
 struct SmCdeqLoopOp {
     SmCdeqHeader          header{};
     std::vector<uint16_t> A_fp16;   // [r x D]
@@ -4265,6 +4292,17 @@ struct SmCdeqLoopOp {
         return op;
     }
 
+    static SmCdeqLoopOp init_hardware_tuned(
+        uint32_t hidden_dim,
+        const spectral::HardwareTopology& hw,
+        uint64_t seed = 0x534D4344455101ULL)
+    {
+        const uint32_t r = hw.derive_tuning().loop_l3_max_rank(hidden_dim);
+        const uint16_t rank_u16 = static_cast<uint16_t>(
+            std::clamp<uint32_t>(r, 1u, std::min<uint32_t>(hidden_dim, 256u)));
+        return init_monotone(hidden_dim, rank_u16, 0.35f, 3u, 3u, 4u, seed);
+    }
+
     void sync_fp16_from_f32() {
         auto sync_vec = [](std::vector<float>& f32, std::vector<uint16_t>& fp16) {
             fp16.resize(f32.size());
@@ -4278,16 +4316,12 @@ struct SmCdeqLoopOp {
         sync_vec(B2_f32, B2_fp16);
     }
 
-    // Apply W_mon * z = ((1 - m) * I - A^T A + B1^T B2 - B2^T B1) * z in O(r * D) using AVX2!
-    void apply_w_mon(const float* z, float* out) const noexcept {
+    // Apply W_mon * z = ((1 - m) * I - A^T A + B1^T B2 - B2^T B1) * z in O(r * D) using AVX2
+    // with caller-provided scratch buffers (strictly 0 heap allocations).
+    void apply_w_mon_scratch(const float* z, float* out, float* az, float* b1z, float* b2z) const noexcept {
         const uint32_t D = header.hidden_dim;
         const uint32_t r = header.rank;
         const float one_minus_m = 1.0f - header.m_strong;
-
-        thread_local std::vector<float> az, b1z, b2z;
-        if (az.size() < r)  az.resize(r);
-        if (b1z.size() < r) b1z.resize(r);
-        if (b2z.size() < r) b2z.resize(r);
 
         for (uint32_t k = 0u; k < r; ++k) {
             az[k]  = spectral::simd::dot_f32_avx2(A_f32.data()  + static_cast<size_t>(k) * D, z, D);
@@ -4295,7 +4329,13 @@ struct SmCdeqLoopOp {
             b2z[k] = spectral::simd::dot_f32_avx2(B2_f32.data() + static_cast<size_t>(k) * D, z, D);
         }
 
-        for (uint32_t d = 0u; d < D; ++d) out[d] = one_minus_m * z[d];
+        const __m256 v_omm = _mm256_set1_ps(one_minus_m);
+        uint32_t d0 = 0u;
+        for (; d0 + 8u <= D; d0 += 8u) {
+            _mm256_storeu_ps(out + d0, _mm256_mul_ps(v_omm, _mm256_loadu_ps(z + d0)));
+        }
+        for (; d0 < D; ++d0) out[d0] = one_minus_m * z[d0];
+
         for (uint32_t k = 0u; k < r; ++k) {
             const float c_a  = -az[k];
             const float c_b1 =  b2z[k]; // + B1^T (B2 z)
@@ -4318,6 +4358,44 @@ struct SmCdeqLoopOp {
         }
     }
 
+    // Apply W_mon * z = ((1 - m) * I - A^T A + B1^T B2 - B2^T B1) * z in O(r * D) using AVX2!
+    void apply_w_mon(const float* z, float* out) const noexcept {
+        const uint32_t r = header.rank;
+        thread_local std::vector<float> az, b1z, b2z;
+        if (az.size() < r)  az.resize(r);
+        if (b1z.size() < r) b1z.resize(r);
+        if (b2z.size() < r) b2z.resize(r);
+        apply_w_mon_scratch(z, out, az.data(), b1z.data(), b2z.data());
+    }
+
+    // Evaluate contractive fixed-point step (zero-alloc scratch variant):
+    //   f(z; u) = (1 - alpha) * z + alpha * (W_mon * z + m * u + bias)
+    void eval_f_step_scratch(const float* z, const float* u, float* fz, float* az, float* b1z, float* b2z) const noexcept {
+        const uint32_t D = header.hidden_dim;
+        const float alpha = header.step_alpha;
+        const float one_m_a = 1.0f - alpha;
+        const float am = alpha * header.m_strong;
+        apply_w_mon_scratch(z, fz, az, b1z, b2z);
+        const float* bias_ptr = bias_f32.data();
+        const __m256 v_one_m_a = _mm256_set1_ps(one_m_a);
+        const __m256 v_alpha   = _mm256_set1_ps(alpha);
+        const __m256 v_am      = _mm256_set1_ps(am);
+        uint32_t d = 0u;
+        for (; d + 8u <= D; d += 8u) {
+            const __m256 vz  = _mm256_loadu_ps(z + d);
+            const __m256 vu  = _mm256_loadu_ps(u + d);
+            const __m256 vfz = _mm256_loadu_ps(fz + d);
+            const __m256 vb  = _mm256_loadu_ps(bias_ptr + d);
+            __m256 vacc = _mm256_mul_ps(v_one_m_a, vz);
+            vacc = _mm256_fmadd_ps(v_alpha, _mm256_add_ps(vfz, vb), vacc);
+            vacc = _mm256_fmadd_ps(v_am, vu, vacc);
+            _mm256_storeu_ps(fz + d, vacc);
+        }
+        for (; d < D; ++d) {
+            fz[d] = one_m_a * z[d] + alpha * (fz[d] + bias_ptr[d]) + am * u[d];
+        }
+    }
+
     // Evaluate contractive fixed-point step:
     //   f(z; u) = (1 - alpha) * z + alpha * (W_mon * z + m * u + bias)
     // Fixed point satisfies: (I - W_mon) z* = m * u + bias  (unique, strongly monotone!)
@@ -4327,8 +4405,23 @@ struct SmCdeqLoopOp {
         const float one_m_a = 1.0f - alpha;
         const float am = alpha * header.m_strong;
         apply_w_mon(z, fz);
-        for (uint32_t d = 0u; d < D; ++d) {
-            fz[d] = one_m_a * z[d] + alpha * (fz[d] + bias_f32[d]) + am * u[d];
+        const float* bias_ptr = bias_f32.data();
+        const __m256 v_one_m_a = _mm256_set1_ps(one_m_a);
+        const __m256 v_alpha   = _mm256_set1_ps(alpha);
+        const __m256 v_am      = _mm256_set1_ps(am);
+        uint32_t d = 0u;
+        for (; d + 8u <= D; d += 8u) {
+            const __m256 vz  = _mm256_loadu_ps(z + d);
+            const __m256 vu  = _mm256_loadu_ps(u + d);
+            const __m256 vfz = _mm256_loadu_ps(fz + d);
+            const __m256 vb  = _mm256_loadu_ps(bias_ptr + d);
+            __m256 vacc = _mm256_mul_ps(v_one_m_a, vz);
+            vacc = _mm256_fmadd_ps(v_alpha, _mm256_add_ps(vfz, vb), vacc);
+            vacc = _mm256_fmadd_ps(v_am, vu, vacc);
+            _mm256_storeu_ps(fz + d, vacc);
+        }
+        for (; d < D; ++d) {
+            fz[d] = one_m_a * z[d] + alpha * (fz[d] + bias_ptr[d]) + am * u[d];
         }
     }
 
@@ -4489,6 +4582,249 @@ struct SmCdeqLoopOp {
             opt_metrics->monotone_margin   = measure_monotone_margin(x_in);
             opt_metrics->aa_steps_used     = last_steps;
             opt_metrics->converged_1e4     = (last_final_res < 1e-4);
+        }
+    }
+
+    // Zero-alloc AVX2 forward pass matching `forward(...)` numerically (< 1e-4):
+    // uses ONLY pre-allocated `SmCdeqWorkspace` buffers (0 heap allocations; returns early if undersized).
+    void forward_zero_alloc_avx2(
+        const float* x_in,
+        float* y_out,
+        SmCdeqWorkspace& ws,
+        SmCdeqForwardMetrics* opt_metrics = nullptr) const noexcept
+    {
+        const uint32_t D = header.hidden_dim;
+        const uint32_t r = header.rank;
+        if (!x_in || !y_out || D == 0u || r == 0u) return;
+
+        const uint8_t W = header.ar_window;
+        const uint8_t M_blk = header.num_blocks;
+        const uint32_t max_aa = std::max<uint32_t>(2u, static_cast<uint32_t>(header.aa_steps));
+        const uint32_t aa_hist_cap = std::clamp<uint32_t>(static_cast<uint32_t>(header.aa_depth), 2u, 16u);
+        const uint32_t need_blocks = static_cast<uint32_t>(M_blk) + 1u;
+
+        if (ws.cap_D < D || ws.cap_r < r || ws.cap_blocks < need_blocks || ws.cap_hist < aa_hist_cap) {
+            return;
+        }
+        if (ws.az.size() < r || ws.b1z.size() < r || ws.b2z.size() < r ||
+            ws.z_cur.size() < D || ws.z_next.size() < D || ws.f_cur.size() < D || ws.u_agg.size() < D ||
+            ws.z_hist.size() < static_cast<size_t>(aa_hist_cap) * D ||
+            ws.g_hist.size() < static_cast<size_t>(aa_hist_cap) * D ||
+            ws.blocks_flat.size() < static_cast<size_t>(need_blocks) * D) {
+            return;
+        }
+
+        float* az_buf  = ws.az.data();
+        float* b1z_buf = ws.b1z.data();
+        float* b2z_buf = ws.b2z.data();
+        float* z_cur   = ws.z_cur.data();
+        float* g_cur   = ws.z_next.data();
+        float* f_cur   = ws.f_cur.data();
+        float* u_mix   = ws.u_agg.data();
+        float* blk_ptr = ws.blocks_flat.data();
+
+        std::memcpy(blk_ptr, x_in, static_cast<size_t>(D) * sizeof(float));
+        uint32_t num_stored_blocks = 1u;
+
+        double last_init_res = 0.0, last_final_res = 0.0;
+        uint32_t last_steps = 0u;
+        const float inv_sqD = 1.0f / std::sqrt(static_cast<float>(D));
+        const float beta_ar = header.ar_beta;
+        const float one_m_b = 1.0f - beta_ar;
+
+        for (uint8_t blk = 1u; blk <= M_blk; ++blk) {
+            // 1. ARLoop sliding-window block attention over B_W = {b_0, b_{m-W+1}, ..., b_m}
+            uint32_t win_ids[258];
+            uint32_t win_len = 0u;
+            win_ids[win_len++] = 0u;
+            const uint32_t cur_m = num_stored_blocks - 1u;
+            const uint32_t start_j = (cur_m + 1u > static_cast<uint32_t>(W))
+                                   ? (cur_m + 1u - static_cast<uint32_t>(W))
+                                   : 1u;
+            for (uint32_t j = start_j; j <= cur_m && win_len < 258u; ++j) {
+                win_ids[win_len++] = j;
+            }
+
+            const float* q_blk = blk_ptr + static_cast<size_t>(cur_m) * D;
+            float logits[258];
+            float max_l = -1e30f;
+            for (uint32_t wi = 0u; wi < win_len; ++wi) {
+                const float* bj = blk_ptr + static_cast<size_t>(win_ids[wi]) * D;
+                logits[wi] = spectral::simd::dot_f32_avx2(q_blk, bj, D) * inv_sqD;
+                if (logits[wi] > max_l) max_l = logits[wi];
+            }
+            float sum_e = 0.0f;
+            for (uint32_t wi = 0u; wi < win_len; ++wi) {
+                logits[wi] = std::exp(logits[wi] - max_l);
+                sum_e += logits[wi];
+            }
+            const float inv_se = 1.0f / std::max(sum_e, 1e-12f);
+
+            std::memset(u_mix, 0, static_cast<size_t>(D) * sizeof(float));
+            for (uint32_t wi = 0u; wi < win_len; ++wi) {
+                const float w = logits[wi] * inv_se;
+                const float* bj = blk_ptr + static_cast<size_t>(win_ids[wi]) * D;
+                const __m256 vw = _mm256_set1_ps(w);
+                uint32_t d = 0u;
+                for (; d + 8u <= D; d += 8u) {
+                    __m256 vu = _mm256_loadu_ps(u_mix + d);
+                    vu = _mm256_fmadd_ps(vw, _mm256_loadu_ps(bj + d), vu);
+                    _mm256_storeu_ps(u_mix + d, vu);
+                }
+                for (; d < D; ++d) u_mix[d] += w * bj[d];
+            }
+            {
+                const __m256 v_omb = _mm256_set1_ps(one_m_b);
+                const __m256 v_b   = _mm256_set1_ps(beta_ar);
+                uint32_t d = 0u;
+                for (; d + 8u <= D; d += 8u) {
+                    const __m256 vq = _mm256_loadu_ps(q_blk + d);
+                    const __m256 vu = _mm256_loadu_ps(u_mix + d);
+                    _mm256_storeu_ps(u_mix + d, _mm256_fmadd_ps(v_b, vu, _mm256_mul_ps(v_omb, vq)));
+                }
+                for (; d < D; ++d) u_mix[d] = one_m_b * q_blk[d] + beta_ar * u_mix[d];
+            }
+
+            // 2. Anderson-Acceleration Fixed-Point Solver for z* = f(z*; u_mix)
+            std::memcpy(z_cur, u_mix, static_cast<size_t>(D) * sizeof(float));
+            uint32_t hist_order[16];
+            uint32_t hist_len = 0u;
+            uint32_t next_slot = 0u;
+
+            double init_res = 0.0;
+            uint32_t steps_used = 0u;
+
+            for (uint32_t k = 0u; k < max_aa; ++k) {
+                eval_f_step_scratch(z_cur, u_mix, f_cur, az_buf, b1z_buf, b2z_buf);
+                double r2 = 0.0;
+                for (uint32_t d = 0u; d < D; ++d) {
+                    const float gd = f_cur[d] - z_cur[d];
+                    g_cur[d] = gd;
+                    r2 += static_cast<double>(gd) * static_cast<double>(gd);
+                }
+                const double cur_res = std::sqrt(r2);
+                if (k == 0u) init_res = cur_res;
+                steps_used = k + 1u;
+                if (cur_res < 1e-5) {
+                    std::memcpy(z_cur, f_cur, static_cast<size_t>(D) * sizeof(float));
+                    break;
+                }
+
+                uint32_t slot = 0u;
+                if (hist_len < aa_hist_cap) {
+                    slot = next_slot++;
+                    hist_order[hist_len++] = slot;
+                } else {
+                    slot = hist_order[0];
+                    for (uint32_t h_i = 0u; h_i + 1u < aa_hist_cap; ++h_i) {
+                        hist_order[h_i] = hist_order[h_i + 1u];
+                    }
+                    hist_order[aa_hist_cap - 1u] = slot;
+                }
+                std::memcpy(ws.z_hist.data() + static_cast<size_t>(slot) * D, f_cur, static_cast<size_t>(D) * sizeof(float));
+                std::memcpy(ws.g_hist.data() + static_cast<size_t>(slot) * D, g_cur, static_cast<size_t>(D) * sizeof(float));
+
+                const uint32_t m_k = hist_len;
+                if (m_k == 1u) {
+                    std::memcpy(z_cur, f_cur, static_cast<size_t>(D) * sizeof(float));
+                } else {
+                    double Gmat[256];
+                    double Lg[256];
+                    double y_tmp[16];
+                    double sol[16];
+                    double tr_g = 0.0;
+                    for (uint32_t i = 0u; i < m_k; ++i) {
+                        const float* gi = ws.g_hist.data() + static_cast<size_t>(hist_order[i]) * D;
+                        for (uint32_t j = i; j < m_k; ++j) {
+                            const float* gj = ws.g_hist.data() + static_cast<size_t>(hist_order[j]) * D;
+                            const double dot = static_cast<double>(spectral::simd::dot_f32_avx2(gi, gj, D));
+                            Gmat[i * m_k + j] = dot;
+                            Gmat[j * m_k + i] = dot;
+                        }
+                        tr_g += Gmat[i * m_k + i];
+                    }
+                    const double reg = std::max(1e-12, 1e-9 * (tr_g / static_cast<double>(m_k)));
+
+                    bool chol_ok = true;
+                    for (uint32_t i = 0u; i < m_k * m_k; ++i) Lg[i] = 0.0;
+                    for (uint32_t i = 0u; i < m_k && chol_ok; ++i) {
+                        for (uint32_t j = 0u; j <= i; ++j) {
+                            double sum = Gmat[i * m_k + j] + ((i == j) ? reg : 0.0);
+                            for (uint32_t p = 0u; p < j; ++p) sum -= Lg[i * m_k + p] * Lg[j * m_k + p];
+                            if (i == j) {
+                                if (!(sum > 1e-30)) { chol_ok = false; break; }
+                                Lg[i * m_k + j] = std::sqrt(sum);
+                            } else {
+                                Lg[i * m_k + j] = sum / Lg[j * m_k + j];
+                            }
+                        }
+                    }
+
+                    if (chol_ok) {
+                        for (uint32_t i = 0u; i < m_k; ++i) {
+                            double s = 1.0;
+                            for (uint32_t p = 0u; p < i; ++p) s -= Lg[i * m_k + p] * y_tmp[p];
+                            y_tmp[i] = s / Lg[i * m_k + i];
+                        }
+                        for (uint32_t ii = m_k; ii > 0u; --ii) {
+                            const uint32_t i = ii - 1u;
+                            double s = y_tmp[i];
+                            for (uint32_t p = i + 1u; p < m_k; ++p) s -= Lg[p * m_k + i] * sol[p];
+                            sol[i] = s / Lg[i * m_k + i];
+                        }
+                        double sum_c = 0.0;
+                        for (uint32_t i = 0u; i < m_k; ++i) sum_c += sol[i];
+                        if (std::abs(sum_c) > 1e-12) {
+                            std::memset(z_cur, 0, static_cast<size_t>(D) * sizeof(float));
+                            for (uint32_t i = 0u; i < m_k; ++i) {
+                                const float ci = static_cast<float>(sol[i] / sum_c);
+                                const float* fi = ws.z_hist.data() + static_cast<size_t>(hist_order[i]) * D;
+                                const __m256 vci = _mm256_set1_ps(ci);
+                                uint32_t d = 0u;
+                                for (; d + 8u <= D; d += 8u) {
+                                    __m256 vz = _mm256_loadu_ps(z_cur + d);
+                                    vz = _mm256_fmadd_ps(vci, _mm256_loadu_ps(fi + d), vz);
+                                    _mm256_storeu_ps(z_cur + d, vz);
+                                }
+                                for (; d < D; ++d) z_cur[d] += ci * fi[d];
+                            }
+                        } else {
+                            std::memcpy(z_cur, f_cur, static_cast<size_t>(D) * sizeof(float));
+                        }
+                    } else {
+                        std::memcpy(z_cur, f_cur, static_cast<size_t>(D) * sizeof(float));
+                    }
+                }
+            }
+
+            eval_f_step_scratch(z_cur, u_mix, f_cur, az_buf, b1z_buf, b2z_buf);
+            double final_r2 = 0.0;
+            for (uint32_t d = 0u; d < D; ++d) {
+                const double diff = static_cast<double>(z_cur[d]) - static_cast<double>(f_cur[d]);
+                final_r2 += diff * diff;
+            }
+            last_init_res  = init_res;
+            last_final_res = std::sqrt(final_r2);
+            last_steps     = steps_used;
+            std::memcpy(blk_ptr + static_cast<size_t>(num_stored_blocks) * D, z_cur, static_cast<size_t>(D) * sizeof(float));
+            ++num_stored_blocks;
+        }
+
+        std::memcpy(y_out, blk_ptr + static_cast<size_t>(num_stored_blocks - 1u) * D, static_cast<size_t>(D) * sizeof(float));
+        if (opt_metrics) {
+            opt_metrics->initial_residual  = last_init_res;
+            opt_metrics->final_residual    = last_final_res;
+            opt_metrics->contraction_ratio = last_final_res / std::max(last_init_res, 1e-12);
+            const double vv = static_cast<double>(spectral::simd::dot_f32_avx2(x_in, x_in, D));
+            if (vv <= 1e-24) {
+                opt_metrics->monotone_margin = static_cast<double>(header.m_strong);
+            } else {
+                apply_w_mon_scratch(x_in, g_cur, az_buf, b1z_buf, b2z_buf);
+                const double v_wv = static_cast<double>(spectral::simd::dot_f32_avx2(x_in, g_cur, D));
+                opt_metrics->monotone_margin = (vv - v_wv) / vv;
+            }
+            opt_metrics->aa_steps_used = last_steps;
+            opt_metrics->converged_1e4 = (last_final_res < 1e-4);
         }
     }
 

@@ -23,6 +23,7 @@
 #include "spectral/eval/kg_spectral_feasibility.hpp"
 #include "spectral/eval/kg_graph_gan.hpp"
 #include "spectral/frontier_lab/frontier_methods.hpp"
+#include "spectral/hardware_topology.hpp"
 #include "spectral/honest_metrics.hpp"
 #include "spectral/io/codec_registry.hpp"
 #include "spectral/io/honest_auditor.hpp"
@@ -407,8 +408,9 @@ static int run_pentad_mode(const std::string& repo_dir,
     const auto cr   = eval::run_ctqw_rival_engine(repo_dir);
     const auto hyg  = eval::run_intelligence_hygiene_audit(repo_dir, model_cfg_path, vram_budget_mb);
     const auto nb   = eval::run_notebook_contract_audit(repo_dir);
-    const auto cert = eval::run_smt_readiness_oracle(sb, model_cfg_path, vram_budget_mb, 700.0, hyg.has_zvocab_codec);
-    const auto mm_certs = eval::run_multimodel_readiness_matrix(sb, repo_dir, vram_budget_mb, hyg.has_zvocab_codec);
+    const auto cert = eval::run_smt_readiness_oracle(sb, model_cfg_path, vram_budget_mb, gan_cfg.target_ratio, hyg.has_zvocab_codec);
+    const uint32_t mm_ref_budget = (vram_budget_mb == 0u || vram_budget_mb < 2304u) ? 2304u : vram_budget_mb;
+    const auto mm_certs = eval::run_multimodel_readiness_matrix(sb, repo_dir, mm_ref_budget, hyg.has_zvocab_codec);
 
     std::cout << "====================================================================================================\n"
               << "SPECTRAL-STREAM-CPP v18.0 — KG OCTAD (ENGINES 1-8 + 28-MUTATION GATE + RFC 6962 MERKLE RECEIPT)\n"
@@ -421,7 +423,8 @@ static int run_pentad_mode(const std::string& repo_dir,
               << " | misclassified_active_headers=" << kg.audit_report.misclassified_active_count << "\n"
               << "  Telemetry Ingest   : sources=" << kg.telemetry_sources_ingested
               << " | Peak RSS=" << std::fixed << std::setprecision(1) << kg.peak_rss_mib << " MiB"
-              << (kg.telemetry_scorecard_path.empty() ? "" : (" (" + kg.telemetry_scorecard_path + ")")) << "\n";
+              << (kg.telemetry_scorecard_path.empty() ? "" : (" (" + kg.telemetry_scorecard_path + ")")) << "\n"
+              << "  Hardware Envelope  : " << HardwareTopology::cached().summary_line() << "\n";
 
     // Engine 1: Sheaf-BugNet
     std::cout << "\n[Engine 1: Sheaf-BugNet — Cellular Sheaf Diffusion & H^1 Cohomology]\n"
@@ -606,6 +609,8 @@ static int run_pentad_mode(const std::string& repo_dir,
     }
 
     eval::GanPriorCertificate gan_cert{};
+    bool kg_prior_export_ok = true;
+    bool pentad_export_ok   = true;
     if (run_kg_gan) {
         if (kg.gnn_layers_executed == 0u) {
             eval::run_avx2_gat_message_passing(kg);
@@ -636,6 +641,7 @@ static int run_pentad_mode(const std::string& repo_dir,
                 std::cout << "  Exported KG Prior  : " << out_kg_prior_json << "\n";
             } else {
                 std::cerr << "ERROR: Failed to export kg_prior.json to " << out_kg_prior_json << "\n";
+                kg_prior_export_ok = false;
             }
         }
     }
@@ -658,6 +664,9 @@ static int run_pentad_mode(const std::string& repo_dir,
                 }
             }
             std::cout << "  Exported KG v19 JSON: " << out_pentad_json << "\n";
+        } else {
+            std::cerr << "ERROR: Failed to export pentad JSON to " << out_pentad_json << "\n";
+            pentad_export_ok = false;
         }
     }
 
@@ -666,12 +675,27 @@ static int run_pentad_mode(const std::string& repo_dir,
         if (mc.verdict != "READY") mm_all_ready = false;
     }
 
+    const std::filesystem::path root_p(repo_dir);
+    const bool m26_vk_ok   = !eval::oracle_detail::detect_vk_whole_size_descriptor_bug(root_p);
+    const bool m27_sh_ok   = !eval::oracle_detail::detect_shader_double_route_scale_bug(root_p);
+    const bool m29_mc_ok   = !eval::oracle_detail::detect_gan_mode_collapse_bug(root_p);
+    const bool m30_cb_ok   = !eval::oracle_detail::detect_gan_critic_bypass_bug(root_p);
+    const bool m31_aa_ok   = !eval::oracle_detail::detect_gan_anti_axiom_zero_bug(root_p);
+    const bool m32_rp_ok   = !eval::oracle_detail::detect_gan_poisoned_replay_bug(root_p);
+    const bool m33_nd_ok   = !eval::oracle_detail::detect_gan_nondet_prng_bug(root_p);
+    const bool m34_crc_ok  = !eval::oracle_detail::detect_crc32c_poly_drift_bug(root_p);
+    const bool live_invariants_ok = m26_vk_ok && m27_sh_ok && m29_mc_ok && m30_cb_ok &&
+                                    m31_aa_ok && m32_rp_ok && m33_nd_ok && m34_crc_ok &&
+                                    nb.wkv_b_interleaved_ok && nb.bpe_256_table_ok &&
+                                    cr.wire_symmetry_bugs.empty();
+
     const bool engine8_feasible = (sf.verdict == "FEASIBLE") && sf.findings.empty();
     bool all_ok = (sb.h1_obstructions == 0u) && (cert.verdict == "READY") && mm_all_ready &&
                   (sb.orphaned_cli_flags == 0u) && (sb.broken_wire_flows == 0u) &&
                   (kg.audit_report.abi_mismatches == 0u) && kg.audit_report.hpc_bugs.empty() &&
                   (kg.audit_report.misclassified_active_count == 0u) &&
-                  (hyg.total_findings == 0u) && (nb.total_findings == 0u);
+                  (hyg.total_findings == 0u) && (nb.total_findings == 0u) &&
+                  live_invariants_ok && kg_prior_export_ok && pentad_export_ok;
     all_ok = all_ok && engine8_feasible;
     if (run_kg_gan) {
         all_ok = all_ok && gan_cert.certified_feasible &&
@@ -694,6 +718,46 @@ static int run_pentad_mode(const std::string& repo_dir,
         all_ok = all_ok && mrep.gate_passed;
     }
 
+    if (!all_ok) {
+        std::cout << "\n[GATE_FAIL SUMMARY]\n";
+        if (sb.h1_obstructions != 0u) std::cout << "  - Engine 1 Sheaf-BugNet: h1_obstructions=" << sb.h1_obstructions << "\n";
+        if (sb.orphaned_cli_flags != 0u) std::cout << "  - Engine 4 Betti-WiringNet: orphaned_cli_flags=" << sb.orphaned_cli_flags << "\n";
+        if (sb.broken_wire_flows != 0u) std::cout << "  - Engine 4 Betti-WiringNet: broken_wire_flows=" << sb.broken_wire_flows << "\n";
+        if (cert.verdict != "READY") {
+            std::cout << "  - Engine 5 SMT-ReadyOracle: verdict=" << cert.verdict << "\n";
+            for (const auto& bl : cert.blockers) std::cout << "      [BLOCKER] " << bl << "\n";
+        }
+        if (!mm_all_ready) {
+            for (const auto& mc : mm_certs) {
+                if (mc.verdict != "READY") {
+                    std::cout << "  - Engine 5 Multi-Model Matrix: [" << mc.verdict << "] " << mc.model_config_path << "\n";
+                }
+            }
+        }
+        if (kg.audit_report.abi_mismatches != 0u) std::cout << "  - CPG Audit: abi_mismatches=" << kg.audit_report.abi_mismatches << "\n";
+        if (!kg.audit_report.hpc_bugs.empty()) std::cout << "  - CPG Audit: hpc_bugs=" << kg.audit_report.hpc_bugs.size() << "\n";
+        if (kg.audit_report.misclassified_active_count != 0u) std::cout << "  - CPG Audit: misclassified_active=" << kg.audit_report.misclassified_active_count << "\n";
+        if (hyg.total_findings != 0u) std::cout << "  - Engine 6 Intelligence-Hygiene: findings=" << hyg.total_findings << "\n";
+        if (nb.total_findings != 0u) std::cout << "  - Engine 7 Notebook-Contract: findings=" << nb.total_findings << "\n";
+        if (!engine8_feasible) std::cout << "  - Engine 8 SpectralFeasibilityOracle: verdict=" << sf.verdict << " findings=" << sf.findings.size() << "\n";
+        if (!live_invariants_ok) {
+            std::cout << "  - Live Contract Invariants (M21/M24..M34): "
+                      << "wkv_b=" << nb.wkv_b_interleaved_ok << " bpe256=" << nb.bpe_256_table_ok
+                      << " wire_sym=" << cr.wire_symmetry_bugs.empty()
+                      << " vk_slab=" << m26_vk_ok << " sh_route=" << m27_sh_ok
+                      << " gan_mc=" << m29_mc_ok << " gan_cb=" << m30_cb_ok
+                      << " gan_aa=" << m31_aa_ok << " gan_rp=" << m32_rp_ok
+                      << " gan_nd=" << m33_nd_ok << " crc_poly=" << m34_crc_ok << "\n";
+        }
+        if (!kg_prior_export_ok) std::cout << "  - Export: failed to write --out-kg-prior\n";
+        if (!pentad_export_ok) std::cout << "  - Export: failed to write --out-pentad\n";
+        if (run_kg_gan && (!gan_cert.certified_feasible || gan_cert.critic_lipschitz_bound > 1.0f || gan_cert.lyapunov_lambda_max >= 0.0)) {
+            std::cout << "  - Engine 9 SpectralGraphGAN: certified_feasible=" << (gan_cert.certified_feasible ? "true" : "false")
+                      << " Lip=" << gan_cert.critic_lipschitz_bound
+                      << " lambda_max=" << gan_cert.lyapunov_lambda_max
+                      << " advisory=" << gan_cert.rd_advisory << "\n";
+        }
+    }
     std::cout << "====================================================================================================\n";
     return all_ok ? 0 : 1;
 }
@@ -719,6 +783,13 @@ int main(int argc, char** argv) {
     bool out_explicit = false;
     eval::CpgOptions cpg_opts{};
     eval::GraphGanConfig gan_cfg{};
+    {
+        const auto& hw = HardwareTopology::cached();
+        gan_cfg.l1d_kib    = static_cast<float>(hw.l1d_bytes) / 1024.0f;
+        gan_cfg.l2_kib     = static_cast<float>(hw.l2_bytes) / 1024.0f;
+        gan_cfg.l3_ccx_mib = static_cast<float>(hw.l3_per_ccx_bytes) / (1024.0f * 1024.0f);
+    }
+    gan_cfg.vram_budget_mb = vram_budget_mb;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -734,7 +805,10 @@ int main(int argc, char** argv) {
         else if (a == "--hpc-deep") { pentad_mode = true; hpc_deep = true; }
         else if (a == "--mutation-bench") { pentad_mode = true; mutation_bench = true; }
         else if (a == "--model-config" && i + 1 < argc) model_cfg_path = argv[++i];
-        else if (a == "--vram-budget-mb" && i + 1 < argc) vram_budget_mb = static_cast<uint32_t>(std::stoul(argv[++i]));
+        else if (a == "--vram-budget-mb" && i + 1 < argc) {
+            vram_budget_mb = static_cast<uint32_t>(std::stoul(argv[++i]));
+            gan_cfg.vram_budget_mb = vram_budget_mb;
+        }
         else if (a == "--out-pentad" && i + 1 < argc) out_pentad_json = argv[++i];
         else if (a == "--json-out" && i + 1 < argc) out_pentad_json = argv[++i];
         else if (a == "--kg-gan") { kg_gan_mode = true; pentad_mode = true; }

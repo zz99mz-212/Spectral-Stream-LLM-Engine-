@@ -73,12 +73,34 @@ public:
         const uint32_t D = hidden_dim_;
         std::fill_n(dst_lat, r, 0.0f);
         const float scale = 1.0f / std::sqrt(static_cast<float>(std::max<uint32_t>(1u, (D + r - 1u) / r)));
-        for (uint32_t i = 0u; i < D; ++i) {
-            const uint32_t b = i % r;
-            const uint32_t fold = i / r;
-            const float sgn = ((fold ^ (b & 1u)) & 1u) ? -scale : scale;
-            dst_lat[b] += sgn * src[i];
+#if defined(__AVX2__) && defined(__FMA__)
+        const __m256 v_sgn_even = _mm256_setr_ps(scale, -scale, scale, -scale, scale, -scale, scale, -scale);
+        const __m256 v_sgn_odd  = _mm256_setr_ps(-scale, scale, -scale, scale, -scale, scale, -scale, scale);
+        for (uint32_t fold = 0u, base = 0u; base < D; ++fold, base += r) {
+            const uint32_t len = std::min<uint32_t>(r, D - base);
+            const float* src_chunk = src + base;
+            const __m256 v_sgn = (fold & 1u) ? v_sgn_odd : v_sgn_even;
+            uint32_t b = 0u;
+            for (; b + 8u <= len; b += 8u) {
+                const __m256 v_src = _mm256_loadu_ps(src_chunk + b);
+                const __m256 v_dst = _mm256_loadu_ps(dst_lat + b);
+                _mm256_storeu_ps(dst_lat + b, _mm256_fmadd_ps(v_sgn, v_src, v_dst));
+            }
+            for (; b < len; ++b) {
+                const float sgn = ((fold ^ (b & 1u)) & 1u) ? -scale : scale;
+                dst_lat[b] += sgn * src_chunk[b];
+            }
         }
+#else
+        for (uint32_t fold = 0u, base = 0u; base < D; ++fold, base += r) {
+            const uint32_t len = std::min<uint32_t>(r, D - base);
+            const float* src_chunk = src + base;
+            for (uint32_t b = 0u; b < len; ++b) {
+                const float sgn = ((fold ^ (b & 1u)) & 1u) ? -scale : scale;
+                dst_lat[b] += sgn * src_chunk[b];
+            }
+        }
+#endif
     }
 
     // Unfold latent_rank -> hidden_dim (exact adjoint of project_down_zero_alloc, adds alpha * result)
@@ -87,12 +109,34 @@ public:
         const uint32_t r = latent_rank_;
         const uint32_t D = hidden_dim_;
         const float scale = alpha / std::sqrt(static_cast<float>(std::max<uint32_t>(1u, (D + r - 1u) / r)));
-        for (uint32_t i = 0u; i < D; ++i) {
-            const uint32_t b = i % r;
-            const uint32_t fold = i / r;
-            const float sgn = ((fold ^ (b & 1u)) & 1u) ? -scale : scale;
-            dst_out[i] += sgn * src_lat[b];
+#if defined(__AVX2__) && defined(__FMA__)
+        const __m256 v_sgn_even = _mm256_setr_ps(scale, -scale, scale, -scale, scale, -scale, scale, -scale);
+        const __m256 v_sgn_odd  = _mm256_setr_ps(-scale, scale, -scale, scale, -scale, scale, -scale, scale);
+        for (uint32_t fold = 0u, base = 0u; base < D; ++fold, base += r) {
+            const uint32_t len = std::min<uint32_t>(r, D - base);
+            float* dst_chunk = dst_out + base;
+            const __m256 v_sgn = (fold & 1u) ? v_sgn_odd : v_sgn_even;
+            uint32_t b = 0u;
+            for (; b + 8u <= len; b += 8u) {
+                const __m256 v_lat = _mm256_loadu_ps(src_lat + b);
+                const __m256 v_dst = _mm256_loadu_ps(dst_chunk + b);
+                _mm256_storeu_ps(dst_chunk + b, _mm256_fmadd_ps(v_sgn, v_lat, v_dst));
+            }
+            for (; b < len; ++b) {
+                const float sgn = ((fold ^ (b & 1u)) & 1u) ? -scale : scale;
+                dst_chunk[b] += sgn * src_lat[b];
+            }
         }
+#else
+        for (uint32_t fold = 0u, base = 0u; base < D; ++fold, base += r) {
+            const uint32_t len = std::min<uint32_t>(r, D - base);
+            float* dst_chunk = dst_out + base;
+            for (uint32_t b = 0u; b < len; ++b) {
+                const float sgn = ((fold ^ (b & 1u)) & 1u) ? -scale : scale;
+                dst_chunk[b] += sgn * src_lat[b];
+            }
+        }
+#endif
     }
 
     // Write compressed loop-phase KV delta for (layer_rel, pass_idx, token_pos) — 0 heap allocs!
@@ -111,7 +155,16 @@ public:
 
         uint16_t* kdst = keys_fp16_.data() + meta_idx * latent_rank_;
         uint16_t* vdst = vals_fp16_.data() + meta_idx * latent_rank_;
-        for (uint32_t j = 0u; j < latent_rank_; ++j) {
+        uint32_t j = 0u;
+#if defined(__AVX2__) && defined(__F16C__)
+        for (; j + 8u <= latent_rank_; j += 8u) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(kdst + j),
+                             _mm256_cvtps_ph(_mm256_loadu_ps(k_lat_.data() + j), _MM_FROUND_TO_NEAREST_INT));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(vdst + j),
+                             _mm256_cvtps_ph(_mm256_loadu_ps(v_lat_.data() + j), _MM_FROUND_TO_NEAREST_INT));
+        }
+#endif
+        for (; j < latent_rank_; ++j) {
             kdst[j] = spectral::simd::float_to_f16(k_lat_[j]);
             vdst[j] = spectral::simd::float_to_f16(v_lat_[j]);
         }
@@ -143,8 +196,30 @@ public:
                 continue;
             }
             const uint16_t* ks = keys_fp16_.data() + mi * latent_rank_;
+#if defined(__AVX2__) && defined(__FMA__)
+            __m256 v_acc0 = _mm256_setzero_ps();
+            __m256 v_acc1 = _mm256_setzero_ps();
+            uint32_t j = 0u;
+            for (; j + 16u <= latent_rank_; j += 16u) {
+                const __m256 k0 = spectral::simd::unpack_f16x8_avx2(ks + j);
+                const __m256 k1 = spectral::simd::unpack_f16x8_avx2(ks + j + 8u);
+                v_acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(q_lat_.data() + j),      k0, v_acc0);
+                v_acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(q_lat_.data() + j + 8u), k1, v_acc1);
+            }
+            v_acc0 = _mm256_add_ps(v_acc0, v_acc1);
+            for (; j + 8u <= latent_rank_; j += 8u) {
+                const __m256 k0 = spectral::simd::unpack_f16x8_avx2(ks + j);
+                v_acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(q_lat_.data() + j), k0, v_acc0);
+            }
+            float raw_dot = spectral::simd::hsum256_ps(v_acc0);
+            for (; j < latent_rank_; ++j) {
+                raw_dot += q_lat_[j] * spectral::simd::f16_to_float(ks[j]);
+            }
+            const float dot = raw_dot * inv_sqrt_r;
+#else
             for (uint32_t j = 0u; j < latent_rank_; ++j) k_lat_[j] = spectral::simd::f16_to_float(ks[j]);
             const float dot = spectral::simd::dot_f32_avx2(q_lat_.data(), k_lat_.data(), latent_rank_) * inv_sqrt_r;
+#endif
             scores_[s] = dot;
             if (dot > max_sc) max_sc = dot;
             ++valid_cnt;
@@ -170,7 +245,16 @@ public:
             if (w <= 1e-7f) continue;
             const size_t mi = base_meta + s;
             const uint16_t* vs = vals_fp16_.data() + mi * latent_rank_;
-            for (uint32_t j = 0u; j < latent_rank_; ++j) {
+            uint32_t j = 0u;
+#if defined(__AVX2__) && defined(__FMA__)
+            const __m256 vw = _mm256_set1_ps(w);
+            for (; j + 8u <= latent_rank_; j += 8u) {
+                const __m256 vv  = spectral::simd::unpack_f16x8_avx2(vs + j);
+                const __m256 agg = _mm256_loadu_ps(agg_lat_.data() + j);
+                _mm256_storeu_ps(agg_lat_.data() + j, _mm256_fmadd_ps(vw, vv, agg));
+            }
+#endif
+            for (; j < latent_rank_; ++j) {
                 agg_lat_[j] += w * spectral::simd::f16_to_float(vs[j]);
             }
         }

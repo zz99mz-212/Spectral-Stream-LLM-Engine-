@@ -708,21 +708,40 @@ inline SpectralFeasibilityReport run_spectral_feasibility_oracle(
     // 0. Ingest real Colab telemetry logs if present in --logs or default downloads dir
     rep.telemetry = feasibility_detail::ingest_colab_telemetry(logs_path);
 
-    // 1. Parse target model config JSON
+    // 1. Parse target model config JSON (scope to text_config if present so vision_config doesn't shadow text fields!)
     {
         const std::string cfg_txt = feasibility_detail::read_file_text(model_cfg_path);
+        std::string text_scope = cfg_txt;
+        const size_t tc_pos = cfg_txt.find("\"text_config\"");
+        if (tc_pos != std::string::npos) {
+            const size_t ob = cfg_txt.find('{', tc_pos);
+            if (ob != std::string::npos) {
+                int depth = 0;
+                for (size_t i = ob; i < cfg_txt.size(); ++i) {
+                    if (cfg_txt[i] == '{') ++depth;
+                    else if (cfg_txt[i] == '}' && --depth == 0) {
+                        text_scope = cfg_txt.substr(ob, i - ob + 1u);
+                        break;
+                    }
+                }
+            }
+        }
         rep.model_type            = feasibility_detail::extract_json_str(cfg_txt, "model_type", "deepseek_v41");
-        rep.num_layers            = feasibility_detail::extract_json_u32(cfg_txt, "num_hidden_layers", 40u);
-        rep.hidden_size           = feasibility_detail::extract_json_u32(cfg_txt, "hidden_size", 5120u);
-        rep.intermediate_size     = feasibility_detail::extract_json_u32(cfg_txt, "intermediate_size", 2304u);
-        rep.moe_intermediate_size = feasibility_detail::extract_json_u32(cfg_txt, "moe_intermediate_size", 2304u);
-        rep.num_attention_heads   = feasibility_detail::extract_json_u32(cfg_txt, "num_attention_heads", 64u);
-        rep.head_dim              = feasibility_detail::extract_json_u32(cfg_txt, "head_dim", 512u);
-        rep.qk_rope_head_dim      = feasibility_detail::extract_json_u32(cfg_txt, "qk_rope_head_dim", 64u);
-        rep.q_lora_rank           = feasibility_detail::extract_json_u32(cfg_txt, "q_lora_rank", 1280u);
-        rep.o_lora_rank           = feasibility_detail::extract_json_u32(cfg_txt, "o_lora_rank", 1024u);
-        rep.o_groups              = feasibility_detail::extract_json_u32(cfg_txt, "o_groups", 8u);
-        rep.n_routed_experts      = feasibility_detail::extract_json_u32(cfg_txt, "n_routed_experts", 384u);
+        rep.num_layers            = feasibility_detail::extract_json_u32(text_scope, "num_hidden_layers", 40u);
+        rep.hidden_size           = feasibility_detail::extract_json_u32(text_scope, "hidden_size", 5120u);
+        rep.moe_intermediate_size = feasibility_detail::extract_json_u32(text_scope, "moe_intermediate_size", 2304u);
+        rep.intermediate_size     = feasibility_detail::extract_json_u32(text_scope, "intermediate_size", rep.moe_intermediate_size);
+        rep.num_attention_heads   = feasibility_detail::extract_json_u32(text_scope, "num_attention_heads", 64u);
+        rep.head_dim              = feasibility_detail::extract_json_u32(text_scope, "head_dim", 512u);
+        rep.qk_rope_head_dim      = feasibility_detail::extract_json_u32(text_scope, "qk_rope_head_dim", 64u);
+        rep.q_lora_rank           = feasibility_detail::extract_json_u32(text_scope, "q_lora_rank", 1280u);
+        rep.o_lora_rank           = feasibility_detail::extract_json_u32(text_scope, "o_lora_rank", 1024u);
+        rep.o_groups              = feasibility_detail::extract_json_u32(text_scope, "o_groups", 8u);
+        rep.n_routed_experts      = feasibility_detail::extract_json_u32(
+                                        text_scope, "n_routed_experts",
+                                        feasibility_detail::extract_json_u32(
+                                            text_scope, "num_local_experts",
+                                            feasibility_detail::extract_json_u32(text_scope, "num_experts", 0u)));
     }
 
     const uint32_t D     = std::max(1u, rep.hidden_size);
@@ -889,7 +908,8 @@ inline SpectralFeasibilityReport run_spectral_feasibility_oracle(
     // + Live Colab Telemetry Cross-Check on dense_attn / shared_mlp OOS_cos
     // ========================================================================
     {
-        const double scale_b = std::clamp(static_cast<double>(vram_budget_mb) / 4608.0, 0.25, 2.0);
+        const double eff_vram_mb = (vram_budget_mb == 0u) ? 7680.0 : static_cast<double>(vram_budget_mb);
+        const double scale_b = std::clamp(eff_vram_mb / 4608.0, 0.25, 2.0);
         const double attn_ratio = std::clamp(21.0 / scale_b, 4.0, 48.0);
         const double mlp_ratio  = std::clamp(9.7 / scale_b, 4.0, 32.0);
 

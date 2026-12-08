@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#include "../hardware_topology.hpp"
+
 namespace spectral::physics {
 
 enum class LayerAttnKind : uint8_t {
@@ -432,6 +434,19 @@ inline LoopTopologyGraph discover_heterogeneous_loop_graph(
     const double out_m = out_sum / static_cast<double>(std::max<uint32_t>(1u, out_n));
     g.outer_vs_inner_smoothness_ratio = static_cast<float>(out_m / std::max(in_m, 1e-4));
     return g;
+}
+
+inline uint16_t compute_hardware_tuned_loop_rank(
+    uint32_t hidden_dim,
+    const spectral::HardwareTopology& hw = spectral::HardwareTopology::cached()) noexcept
+{
+    return static_cast<uint16_t>(hw.derive_tuning().loop_l3_max_rank(hidden_dim));
+}
+
+inline uint8_t compute_hardware_tuned_max_loops(
+    const spectral::HardwareTopology& hw = spectral::HardwareTopology::cached()) noexcept
+{
+    return static_cast<uint8_t>(hw.derive_tuning().loop_recommended_max_passes);
 }
 
 } // namespace spectral::physics

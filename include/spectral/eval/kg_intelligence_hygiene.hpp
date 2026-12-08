@@ -171,8 +171,8 @@ inline LyapunovCascadeReport estimate_lyapunov_cascade(
     lr.projected_dense_mb = dense_fp16_mb / dense_ratio;
     lr.projected_moe_mb   = bp.is_moe() ? (moe_fp16_mb / moe_ratio) : 0.0;
 
-    // Respect tight VRAM budget if user passes smaller target
-    const double vram_cap_eff = static_cast<double>(vram_budget_mb);
+    // Respect tight VRAM budget if user passes smaller target (0 = dynamic / RX 6600 7680 MiB cap)
+    const double vram_cap_eff = (vram_budget_mb == 0u) ? 7680.0 : static_cast<double>(vram_budget_mb);
     if (lr.projected_dense_mb + lr.projected_moe_mb > vram_cap_eff) {
         const double sc = vram_cap_eff / std::max(1.0, lr.projected_dense_mb + lr.projected_moe_mb);
         lr.projected_dense_mb *= sc;

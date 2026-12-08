@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "spectral/engine/hf_config_parser.hpp"
+#include "spectral/hardware_topology.hpp"
 #include "spectral/manifest.hpp"
 #include "spectral/tesseract/receipts_and_authority.hpp"
 
@@ -130,13 +131,14 @@ struct DeploymentProfileV18 {
 
 int main(int argc, char** argv) {
     std::string config_path = "configs/models/deepseek_v41_flash.json";
+    bool config_explicit = false;
     std::string json_out;
     uint64_t ctx_len = 131072ULL; // 128K context default
     double budget_mb = 7680.0;    // RX 6600 7,680 MiB default ceiling
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--config" && i + 1 < argc) config_path = argv[++i];
+        if (a == "--config" && i + 1 < argc) { config_path = argv[++i]; config_explicit = true; }
         else if (a == "--ctx" && i + 1 < argc) ctx_len = std::stoull(argv[++i]);
         else if (a == "--budget-mb" && i + 1 < argc) budget_mb = std::stod(argv[++i]);
         else if (a == "--json" && i + 1 < argc) json_out = argv[++i];
@@ -145,11 +147,27 @@ int main(int argc, char** argv) {
     HardwareRooflineV18 hw;
     DeepSeekV41Config ds{};
     bool loaded_cfg = false;
+    std::string cfg_err;
+    if (config_explicit) {
+        std::ifstream cf(config_path);
+        if (!cf) {
+            std::cerr << "[ERROR] Failed to open --config file: " << config_path << "\n";
+            return 1;
+        }
+    }
     try {
         ds = DeepSeekV41Config::from_json_file(config_path);
         loaded_cfg = true;
+    } catch (const std::exception& ex) {
+        loaded_cfg = false;
+        cfg_err = ex.what();
     } catch (...) {
         loaded_cfg = false;
+        cfg_err = "unknown error";
+    }
+    if (!loaded_cfg && config_explicit) {
+        std::cerr << "[ERROR] Failed to parse --config file '" << config_path << "': " << cfg_err << "\n";
+        return 1;
     }
 
     const double kv_gb = (static_cast<double>(ctx_len) * static_cast<double>(DeepSeekV41Config::kExactKvBytesPerToken)) / 1e9;
@@ -216,7 +234,9 @@ int main(int argc, char** argv) {
         }
     };
 
+    const auto& hw_topo = spectral::HardwareTopology::cached();
     std::cout << "=== Spectral-Stream-CPP v18.0 Honest Hardware Roofline Simulator (`spectral-sim`) ===\n";
+    std::cout << "  Hardware Topology  : " << hw_topo.summary_line() << "\n";
     std::cout << "Config Source  : " << config_path << (loaded_cfg ? " (parsed)" : " (ground-truth defaults)") << "\n";
     std::cout << "Model Topology : DeepSeek-V4.1-Flash (" << ds.num_hidden_layers << "L | d=" << ds.hidden_size
               << " | " << ds.n_routed_experts << "E Top-" << ds.num_experts_per_tok
@@ -266,8 +286,11 @@ int main(int argc, char** argv) {
 
     if (!json_out.empty()) {
         std::ofstream jf(json_out);
-        if (jf) {
-            jf << std::fixed << std::setprecision(3)
+        if (!jf) {
+            std::cerr << "[ERROR] Failed to open --json output path for writing: " << json_out << "\n";
+            return 1;
+        }
+        jf << std::fixed << std::setprecision(3)
                << "{\n"
                << "  \"version\": \"18.0\",\n"
                << "  \"zen_plus_ddr4_bw_gbs\": " << hw.cpu_ddr4_bw_gbs << ",\n"
@@ -295,7 +318,6 @@ int main(int argc, char** argv) {
                    << (i + 1 < profiles.size() ? ",\n" : "\n");
             }
             jf << "  ]\n}\n";
-        }
     }
 
     return all_valid ? 0 : 1;

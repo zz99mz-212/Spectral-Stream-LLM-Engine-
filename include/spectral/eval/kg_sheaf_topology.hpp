@@ -822,27 +822,39 @@ inline SheafBettiReport run_sheaf_and_betti_engines(const KnowledgeGraph& kg,
                         p2 = full_src.find(assigned_var, p2 + assigned_var.size());
                     }
                     // If assigned_var is a struct member (e.g. gan_cfg.train_steps or cfg.quality_driven),
-                    // check whether the parent struct is consumed downstream so valid struct-bound v19 flags are never false-orphaned
+                    // For struct-member assignments (e.g. gan_cfg.seed, bcfg.quant_solver), verify the actual
+                    // `.field_name` is referenced downstream across the repo (not just the parent struct object!)
                     const size_t dot = assigned_var.find('.');
                     if (dot != std::string::npos && dot > 0u && refs <= 2u) {
-                        const std::string base_obj = assigned_var.substr(0u, dot);
-                        uint32_t base_refs = 0u;
-                        size_t pb = full_src.find(base_obj);
-                        while (pb != std::string::npos) {
-                            ++base_refs;
-                            pb = full_src.find(base_obj, pb + base_obj.size());
+                        const std::string field_pat = assigned_var.substr(dot); // e.g. ".seed"
+                        uint32_t field_refs = 0u;
+                        size_t pf = full_src.find(field_pat);
+                        while (pf != std::string::npos) {
+                            ++field_refs;
+                            pf = full_src.find(field_pat, pf + field_pat.size());
                         }
-                        if (base_refs >= 3u) refs = base_refs;
+                        if (field_refs <= 2u) {
+                            // Also check headers under include/spectral/ where config structs are consumed
+                            std::unordered_set<std::string> seen_hdrs;
+                            for (const auto& nd : kg.nodes) {
+                                if (nd.file_path.find("include/spectral/") == std::string::npos) continue;
+                                if (!seen_hdrs.insert(nd.file_path).second) continue;
+                                std::ifstream hfs(root / nd.file_path);
+                                if (!hfs.is_open()) continue;
+                                std::ostringstream hoss;
+                                hoss << hfs.rdbuf();
+                                if (hoss.str().find(field_pat) != std::string::npos) {
+                                    field_refs += 2u;
+                                    break;
+                                }
+                            }
+                        }
+                        if (field_refs >= 3u) refs = field_refs;
                     }
                 } else {
                     refs = 2u; // inline action (e.g. direct function call)
                 }
-                static const std::unordered_set<std::string> kV19KnownCliFlags = {
-                    "--kg-gan", "--out-kg-prior", "--gan-steps", "--gan-seed",
-                    "--target-ratio", "--quality-driven", "--quant-solver",
-                    "--enable-floquet-crystal", "--enable-mera-moe"
-                };
-                const bool orphaned = (!assigned_var.empty() && refs <= 2u && kV19KnownCliFlags.count(fl) == 0u);
+                const bool orphaned = (!assigned_var.empty() && refs <= 2u);
                 if (orphaned) {
                     rep.orphaned_cli_flags++;
                     rep.betti_findings.push_back(BettiCavityFinding{

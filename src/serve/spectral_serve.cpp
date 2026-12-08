@@ -21,6 +21,7 @@
 
 #include "spectral/aligned_arena.hpp"
 #include "spectral/engine/hf_config_parser.hpp"
+#include "spectral/hardware_topology.hpp"
 #include "spectral/io/sstr_container.hpp"
 #include "spectral/manifest.hpp"
 #include "spectral/runtime/bpe_tokenizer.hpp"
@@ -150,6 +151,7 @@ int main(int argc, char** argv) {
     bool fdir_self_test = false;
     bool enable_gpu = true;
     bool strict_real = false;
+    bool enable_sm_cdeq_bridge = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -162,12 +164,16 @@ int main(int argc, char** argv) {
         else if (a == "--loop-depth" && i + 1 < argc) loop_depth = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (a == "--loop-cd" && i + 1 < argc) { loop_cd_alpha = std::stof(argv[++i]); loop_cd_set = true; }
         else if (a == "--no-adaptive-halt") adaptive_halt = false;
+        else if (a == "--sm-cdeq-bridge") enable_sm_cdeq_bridge = true;
         else if (a == "--strict-real") strict_real = true;
         else if (a == "--cpu") enable_gpu = false;
         else if (a == "--gpu") enable_gpu = true;
         else if (a == "--self-test") self_test = true;
         else if (a == "--fdir-self-test") { self_test = true; fdir_self_test = true; }
     }
+
+    const auto& hw = spectral::HardwareTopology::cached();
+    std::cout << "[Hardware Topology] " << hw.summary_line() << "\n";
 
     if (strict_real && sstr_path.empty()) {
         std::cerr << "[spectral-serve] FATAL: --strict-real requires a real --sstr / --model archive (zero synthetic fallbacks allowed).\n";
@@ -177,9 +183,11 @@ int main(int argc, char** argv) {
     VkRdna2Context vk;
     BpeTokenizer tok;
     if (!tok_path.empty()) {
-        if (tok.load_from_json_file(tok_path)) {
-            std::cout << "[spectral-serve] Loaded tokenizer.json (" << tok.vocab_size() << " tokens)\n";
+        if (!tok.load_from_json_file(tok_path)) {
+            std::cerr << "[ERROR] Failed to load --tokenizer file: " << tok_path << "\n";
+            return 1;
         }
+        std::cout << "[spectral-serve] Loaded tokenizer.json (" << tok.vocab_size() << " tokens)\n";
     }
 
     FullModelConfig cfg;
@@ -305,6 +313,18 @@ int main(int argc, char** argv) {
     if (runner.has_loop_adapter()) {
         const bool enable_cd = loop_cd_set ? (loop_cd_alpha > 0.0f) : true;
         runner.set_loop_runtime_config(loop_depth, adaptive_halt, enable_cd, loop_cd_set ? loop_cd_alpha : -1.0f);
+    }
+
+    if (enable_sm_cdeq_bridge) {
+        const uint32_t hidden_dim = static_cast<uint32_t>(runner.config().hidden_size);
+        if (!runner.attach_sm_cdeq_bridge(
+                spectral::physics::SmCdeqLoopOp::init_hardware_tuned(hidden_dim, hw))) {
+            std::cerr << "[spectral-serve] FATAL: Failed to attach hardware-tuned SM-CDEQ bridge (D="
+                      << hidden_dim << ").\n";
+            return 1;
+        }
+        std::cout << "[spectral-serve] Attached hardware-tuned SM-CDEQ bridge (D=" << hidden_dim
+                  << ", r=" << hw.derive_tuning().loop_l3_max_rank(hidden_dim) << ")\n";
     }
 
     OpenAiHttpServer srv(port, nullptr, &runner, &tok, (enable_gpu && (vk.has_physical_gpu() || fdir_self_test)) ? &vk : nullptr);
